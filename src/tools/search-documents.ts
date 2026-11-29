@@ -271,6 +271,7 @@ export const registerSearchDocuments: ToolRegistrar = (server, context) => {
     guarded(async (input: Input) => {
       const page = await search(input, context);
       const detailed = input.response_format === "detailed";
+      await context.workspace.prepareCollections(page.hits.map((hit) => hit.document.collectionId));
       const blocks = await Promise.all(page.hits.map((hit) => formatHit(hit, detailed, context)));
       return ok([header(page, input), ...blocks].join("\n\n"));
     }),

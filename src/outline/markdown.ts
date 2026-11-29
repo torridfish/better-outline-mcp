@@ -2,7 +2,7 @@
 export interface Heading {
   /** 1 to 6. */
   level: number;
-  /** The heading text without the "#" marks. */
+  /** The heading text without the "#" marks. Can be empty. */
   text: string;
   /** 1-based number of the heading line. */
   line: number;
@@ -12,40 +12,61 @@ export interface Heading {
   ancestors: string[];
 }
 
-/** Splits document text into lines. A final newline does not make an extra line. */
+/**
+ * Splits document text into lines at "\n". A "\r" stays part of its line, so that joining the lines
+ * with "\n" gives the text back. A final newline does not make an extra line.
+ */
 export function splitLines(text: string): string[] {
   if (text === "") {
     return [];
   }
-  const lines = text.split(/\r?\n/);
+  const lines = text.split("\n");
   if (lines.at(-1) === "") {
     lines.pop();
   }
   return lines;
 }
 
-const FENCE = /^ {0,3}(`{3,}|~{3,})/;
-const ATX = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/;
+/** CommonMark section 4.5: the info string of a backtick fence cannot contain a backtick. */
+const BACKTICK_FENCE = /^ {0,3}(`{3,})[^`]*$/;
+const TILDE_FENCE = /^ {0,3}(~{3,})/;
+const CLOSING_FENCE = /^ {0,3}(`{3,}|~{3,})[ \t]*\r?$/;
+const ATX = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*\r?$/;
+
+/** For each line: true when it is inside a fenced code block, including the fence lines. */
+export function codeLines(lines: string[]): boolean[] {
+  const inCode: boolean[] = [];
+  let fence: { char: string; length: number } | undefined;
+  for (const line of lines) {
+    if (fence) {
+      inCode.push(true);
+      const close = CLOSING_FENCE.exec(line);
+      // A fence closes with the same character, at least as many of them, and nothing else on the line.
+      if (close && close[1]![0] === fence.char && close[1]!.length >= fence.length) {
+        fence = undefined;
+      }
+      continue;
+    }
+    const open = BACKTICK_FENCE.exec(line) ?? TILDE_FENCE.exec(line);
+    if (open) {
+      fence = { char: open[1]![0]!, length: open[1]!.length };
+      inCode.push(true);
+      continue;
+    }
+    inCode.push(false);
+  }
+  return inCode;
+}
 
 /**
  * Finds the ATX headings ("## Title") of a markdown document.
  * Lines inside fenced code blocks are not headings, also when they start with "#".
  */
 export function parseHeadings(lines: string[]): Heading[] {
+  const inCode = codeLines(lines);
   const headings: Heading[] = [];
-  let fence: { char: string; length: number } | undefined;
-
   lines.forEach((line, index) => {
-    const fenceMatch = FENCE.exec(line);
-    if (fence) {
-      // A fence closes with the same character, at least as many of them, and nothing else on the line.
-      if (fenceMatch && fenceMatch[1]![0] === fence.char && fenceMatch[1]!.length >= fence.length && line.trim() === fenceMatch[1]) {
-        fence = undefined;
-      }
-      return;
-    }
-    if (fenceMatch) {
-      fence = { char: fenceMatch[1]![0]!, length: fenceMatch[1]!.length };
+    if (inCode[index]) {
       return;
     }
     const match = ATX.exec(line);
@@ -65,10 +86,11 @@ export function parseHeadings(lines: string[]): Heading[] {
   return headings;
 }
 
-/** Heading text for comparison: no markdown emphasis or code marks, single spaces, lower case. */
+/** Heading text for comparison: links reduced to their label, no emphasis or code marks, single spaces, lower case. */
 export function normalizeHeading(text: string): string {
   return text
     .replace(/^#+\s*/, "")
+    .replace(/!?\[((?:\\.|[^\]\\])*)\]\([^)]*\)/g, "$1")
     .replace(/\\([\\`*_{}[\]()#+\-.!])/g, "$1")
     .replace(/[*_`~]/g, "")
     .replace(/\s+/g, " ")
@@ -76,14 +98,22 @@ export function normalizeHeading(text: string): string {
     .toLowerCase();
 }
 
+/** A heading text for display: "(empty heading)" for an empty one. */
+export function headingLabel(text: string): string {
+  return text.trim() === "" ? "(empty heading)" : text;
+}
+
 export type SectionMatch = { kind: "found"; heading: Heading } | { kind: "none" } | { kind: "ambiguous"; candidates: Heading[] };
 
 /**
  * Finds the section that a model named.
  * The name is a heading text, or a path of heading texts joined with " > " ("Methods > Search space")
- * to choose between headings that have the same text.
- * Comparison ignores case, emphasis marks and extra spaces. When no heading is equal to the name,
- * a heading that contains the name matches, if it is the only one.
+ * to choose between headings that have the same text. Comparison ignores case, link targets,
+ * emphasis marks and extra spaces. A name never matches a heading that only contains it.
+ *
+ * For a path, the headings whose nearest ancestors are exactly the given ones match first.
+ * A heading whose own text is the whole name ("A > B") also matches at this step.
+ * Only when nothing matches, the given ancestors may skip levels.
  */
 export function findSection(headings: Heading[], name: string): SectionMatch {
   const parts = name.split(" > ").map(normalizeHeading).filter(Boolean);
@@ -91,32 +121,35 @@ export function findSection(headings: Heading[], name: string): SectionMatch {
   if (wanted === undefined) {
     return { kind: "none" };
   }
-  const wantedAncestors = parts.slice(0, -1);
+  const pick = (candidates: Heading[]): SectionMatch | undefined => {
+    const unique = [...new Set(candidates)];
+    if (unique.length === 1) {
+      return { kind: "found", heading: unique[0]! };
+    }
+    return unique.length > 1 ? { kind: "ambiguous", candidates: unique.sort((a, b) => a.line - b.line) } : undefined;
+  };
+  const named = headings.filter((heading) => normalizeHeading(heading.text) === wanted);
+  if (parts.length === 1) {
+    return pick(named) ?? { kind: "none" };
+  }
 
-  const underPath = (heading: Heading) => {
-    // The given ancestors must appear in order in the ancestors of the heading. Levels between them can be skipped.
+  const wantedAncestors = parts.slice(0, -1);
+  const ancestorsOf = (heading: Heading) => heading.ancestors.map(normalizeHeading);
+  const endsWith = (heading: Heading) => {
+    const ancestors = ancestorsOf(heading);
+    const tail = ancestors.slice(ancestors.length - wantedAncestors.length);
+    return tail.length === wantedAncestors.length && tail.every((ancestor, index) => ancestor === wantedAncestors[index]);
+  };
+  const inOrder = (heading: Heading) => {
     let position = 0;
-    for (const ancestor of heading.ancestors.map(normalizeHeading)) {
+    for (const ancestor of ancestorsOf(heading)) {
       if (ancestor === wantedAncestors[position]) {
         position += 1;
       }
     }
     return position === wantedAncestors.length;
   };
-
-  const pick = (candidates: Heading[]): SectionMatch | undefined => {
-    if (candidates.length === 1) {
-      return { kind: "found", heading: candidates[0]! };
-    }
-    return candidates.length > 1 ? { kind: "ambiguous", candidates } : undefined;
-  };
-
-  const candidates = headings.filter(underPath);
-  // A name that contains " > " can also be one heading text.
   const whole = normalizeHeading(name);
-  return (
-    pick(candidates.filter((heading) => normalizeHeading(heading.text) === wanted)) ??
-    (parts.length > 1 ? pick(headings.filter((heading) => normalizeHeading(heading.text) === whole)) : undefined) ??
-    pick(candidates.filter((heading) => normalizeHeading(heading.text).includes(wanted))) ?? { kind: "none" }
-  );
+  const literal = headings.filter((heading) => normalizeHeading(heading.text) === whole);
+  return pick([...named.filter(endsWith), ...literal]) ?? pick(named.filter(inOrder)) ?? { kind: "none" };
 }

@@ -70,7 +70,7 @@ describe("Workspace", () => {
   it("shows untitled and multi-line names on one line in a breadcrumb", async () => {
     const tree = [{ id: "p", url: "", title: "", children: [{ id: "c", url: "", title: "child", children: [{ id: "g", url: "", title: "leaf", children: [] }] }] }];
     const { workspace } = setup({
-      "/api/collections.list": () => [{ id: ids.music, url: "", urlId: "D2vpoD4pxc", name: "mu\nsic" }],
+      "/api/collections.info": () => ({ id: ids.music, url: "", urlId: "D2vpoD4pxc", name: "mu\nsic" }),
       "/api/collections.documents": () => tree,
     });
     expect(await workspace.breadcrumb({ id: "g", collectionId: ids.music, parentDocumentId: "c", publishedAt: "2026-01-01T00:00:00Z", archivedAt: null, deletedAt: null })).toBe(
@@ -205,13 +205,13 @@ describe("Workspace", () => {
   ])("does not read the tree for %s", async (_label, fields) => {
     const { outline, workspace } = setup();
     expect(await workspace.breadcrumb({ id: ids.day, collectionId: ids.music, ...fields })).toBe("music");
-    expect(paths(outline)).toEqual(["/api/collections.list"]);
+    expect(paths(outline)).toEqual(["/api/collections.info"]);
   });
 
   it("does not read the tree of a collection that the user cannot read", async () => {
     const { outline, workspace } = setup();
     expect(await workspace.breadcrumb({ id: ids.day, collectionId: ids.gcg, ...published, parentDocumentId: ids.note })).toBeUndefined();
-    expect(paths(outline)).toEqual(["/api/collections.list"]);
+    expect(paths(outline)).toEqual(["/api/collections.info"]);
   });
 
   it.each([500, 429])("keeps the collection name when the tree answers %i", async (status) => {
@@ -231,7 +231,32 @@ describe("Workspace", () => {
     expect(await workspace.breadcrumb({ id: ids.draft, collectionId: null })).toBeUndefined();
     expect(outline.calls).toHaveLength(0);
     expect(await workspace.breadcrumb({ id: ids.draft, collectionId: ids.gcg })).toBeUndefined();
-    expect(paths(outline)).toEqual(["/api/collections.list"]);
+    expect(paths(outline)).toEqual(["/api/collections.info"]);
+  });
+
+  it("reads one collection with collections.info when the list is not loaded, once per collection", async () => {
+    const { outline, workspace } = setup();
+    const [a, b] = await Promise.all([workspace.collection(ids.music), workspace.collection(ids.music)]);
+    expect(a?.name).toBe("music");
+    expect(b).toBe(a);
+    expect(await workspace.collection(ids.gcg)).toBeUndefined();
+    expect(paths(outline)).toEqual(["/api/collections.info", "/api/collections.info"]);
+  });
+
+  it("passes on a collections.info error other than 403 and 404", async () => {
+    const { workspace } = setup({ "/api/collections.info": () => jsonResponse(500, { error: "x", message: "boom" }) });
+    await expect(workspace.collection(ids.music)).rejects.toMatchObject({ status: 500 });
+  });
+
+  it("loads the list for more than 3 unknown collections, and not for fewer", async () => {
+    const few = setup();
+    await few.workspace.prepareCollections([ids.music, ids.music, ids.school, null]);
+    expect(few.outline.calls).toHaveLength(0);
+    const many = setup();
+    await many.workspace.prepareCollections(["a", "b", "c", "d"]);
+    expect(paths(many.outline)).toEqual(["/api/collections.list"]);
+    await many.workspace.collection(ids.music);
+    expect(paths(many.outline)).toEqual(["/api/collections.list"]);
   });
 
   it("still gives the collection name when the tree cannot be read", async () => {

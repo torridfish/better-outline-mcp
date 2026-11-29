@@ -1,7 +1,18 @@
 import { isUuid } from "../outline/ids.js";
+import { UnsupportedTypeError } from "../outline/client.js";
+import { codeLines, splitLines } from "../outline/markdown.js";
+import { truncate } from "./format.js";
 import type { ToolContext } from "./types.js";
 
-export interface LoadedImage {
+export interface ImageRef {
+  /** Attachment UUID, lower case. */
+  id: string;
+  /** 1-based line number in the document. */
+  line: number;
+  alt: string;
+}
+
+export interface LoadedImage extends ImageRef {
   /** base64 */
   data: string;
   mimeType: string;
@@ -9,69 +20,90 @@ export interface LoadedImage {
 
 export const MAX_IMAGES = 5;
 export const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
-const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+export const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 
-/** Markdown images: ![alt](target "title"). The target is the first run of characters without a space or ")". */
-const IMAGE = /!\[[^\]]*\]\(\s*<?([^\s)>]+)>?[^)]*\)/g;
+/** Markdown images on one line: ![alt](target "title"). The alt text can contain escaped brackets. */
+const IMAGE = /!\[((?:\\.|[^\]\\\n])*)\]\(\s*<?([^\s)>]+)>?(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/g;
+/** Inline code spans on one line. Images inside them are examples, not images. */
+const CODE_SPAN = /(`+)(?:(?!\1).)+?\1/g;
 
 /**
- * Finds the attachment ids of the images in markdown text, in order and without repeats.
- * Only images that are stored in Outline (`/api/attachments.redirect?id=<uuid>`) are returned:
- * this server does not fetch URLs of other hosts that a document names.
+ * Finds the images of markdown text that are stored in Outline (`/api/attachments.redirect?id=<uuid>`),
+ * in order and without repeats. Images in code are ignored.
+ * This server does not fetch other image URLs that a document names: they are only counted.
+ *
+ * @param firstLine the document line number of the first line of `markdown`.
  */
-export function attachmentIds(markdown: string, publicUrl: string): { ids: string[]; external: number } {
-  const ids: string[] = [];
-  let external = 0;
-  for (const match of markdown.matchAll(IMAGE)) {
-    let url: URL;
-    try {
-      url = new URL(match[1]!, publicUrl);
-    } catch {
-      continue;
+export function findImages(markdown: string, publicUrl: string, firstLine = 1): { images: ImageRef[]; others: number } {
+  const lines = splitLines(markdown);
+  const inCode = codeLines(lines);
+  const images: ImageRef[] = [];
+  let others = 0;
+  lines.forEach((raw, index) => {
+    if (inCode[index]) {
+      return;
     }
-    const id = url.searchParams.get("id");
-    if (url.origin === publicUrl && url.pathname === "/api/attachments.redirect" && id && isUuid(id)) {
-      if (!ids.includes(id.toLowerCase())) {
-        ids.push(id.toLowerCase());
+    const line = raw.replace(CODE_SPAN, (span) => " ".repeat(span.length));
+    for (const match of line.matchAll(IMAGE)) {
+      let url: URL;
+      try {
+        url = new URL(match[2]!, publicUrl);
+      } catch {
+        others += 1;
+        continue;
       }
-    } else {
-      external += 1;
+      const id = url.searchParams.get("id");
+      if (url.origin === publicUrl && url.pathname === "/api/attachments.redirect" && id && isUuid(id)) {
+        if (!images.some((image) => image.id === id.toLowerCase())) {
+          images.push({ id: id.toLowerCase(), line: firstLine + index, alt: match[1]!.replace(/\\(.)/g, "$1").trim() });
+        }
+      } else {
+        others += 1;
+      }
     }
-  }
-  return { ids, external };
+  });
+  return { images, others };
+}
+
+/** "line 12, "a cat"" */
+export function imageLabel(image: ImageRef): string {
+  return `line ${image.line}${image.alt ? `, "${truncate(image.alt.replace(/\s+/g, " "), 80)}"` : ""}`;
 }
 
 /**
  * Loads the images of a piece of markdown from Outline.
  * A failure for one image becomes a note and does not fail the others.
  */
-export async function loadImages(markdown: string, context: ToolContext): Promise<{ images: LoadedImage[]; notes: string[] }> {
-  const { ids, external } = attachmentIds(markdown, context.publicUrl);
+export async function loadImages(markdown: string, firstLine: number, context: ToolContext): Promise<{ images: LoadedImage[]; notes: string[] }> {
+  const { images: found, others } = findImages(markdown, context.publicUrl, firstLine);
   const notes: string[] = [];
-  if (external > 0) {
-    notes.push(`${external} image${external === 1 ? " is" : "s are"} on another host and ${external === 1 ? "is" : "are"} not returned.`);
+  if (others > 0) {
+    notes.push(`${others} image${others === 1 ? " is" : "s are"} not stored in Outline and ${others === 1 ? "is" : "are"} not returned.`);
   }
-  if (ids.length > MAX_IMAGES) {
-    notes.push(`The lines have ${ids.length} images. Only the first ${MAX_IMAGES} are returned: read fewer lines to get the others.`);
+  if (found.length > MAX_IMAGES) {
+    notes.push(`These lines have ${found.length} images. Only the first ${MAX_IMAGES} are returned: read fewer lines to get the others.`);
   }
   const results = await Promise.all(
-    ids.slice(0, MAX_IMAGES).map(async (id, index) => {
+    found.slice(0, MAX_IMAGES).map(async (image): Promise<LoadedImage | string> => {
       try {
-        return await context.client.download(id, MAX_IMAGE_BYTES);
+        const file = await context.client.download(image.id, MAX_IMAGE_BYTES, IMAGE_TYPES);
+        // Convert at once, so that the raw bytes can be released before the next image.
+        return { ...image, data: Buffer.from(file.bytes).toString("base64"), mimeType: file.mimeType };
       } catch (error) {
-        return `Image ${index + 1} could not be loaded: ${error instanceof Error ? error.message : String(error)}`;
+        if (error instanceof UnsupportedTypeError) {
+          return `The image at ${imageLabel(image)} has the type ${error.mimeType}, which cannot be returned.`;
+        }
+        return `The image at ${imageLabel(image)} could not be loaded: ${error instanceof Error ? error.message : String(error)}`;
       }
     }),
   );
   const images: LoadedImage[] = [];
-  results.forEach((result, index) => {
+  for (const result of results) {
     if (typeof result === "string") {
       notes.push(result);
-    } else if (!IMAGE_TYPES.has(result.mimeType)) {
-      notes.push(`Image ${index + 1} has the type ${result.mimeType}, which cannot be returned.`);
     } else {
-      images.push({ data: Buffer.from(result.bytes).toString("base64"), mimeType: result.mimeType });
+      images.push(result);
     }
-  });
+  }
   return { images, notes };
 }

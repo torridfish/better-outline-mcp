@@ -16,10 +16,12 @@ async function api(endpoint: string, payload: object): Promise<any> {
 // Read-only. These tests need a workspace with published documents, of which one has headings.
 describe.skipIf(!liveEnabled)("read_document against a real Outline", () => {
   /** Documents of the workspace, as Outline returns them. */
-  let documents: Array<{ urlId: string; text: string; revision: number; title: string }>;
+  let documents: Array<{ urlId: string; text: string; revision: number; title: string; updatedAt: string }>;
 
   beforeAll(async () => {
-    documents = await api("documents.list", { limit: 50 });
+    // Documents that someone edits during the test would not match the text that was read at the start.
+    const hourAgo = Date.now() - 60 * 60 * 1000;
+    documents = (await api("documents.list", { limit: 100 })).filter((d: { updatedAt: string }) => Date.parse(d.updatedAt) < hourAgo);
     expect(documents.length).toBeGreaterThan(0);
   });
 
@@ -85,7 +87,35 @@ describe.skipIf(!liveEnabled)("read_document against a real Outline", () => {
       expect(["image/png", "image/jpeg", "image/gif", "image/webp"]).toContain(image.mimeType);
       expect(Buffer.from(image.data!, "base64").length).toBeGreaterThan(100);
     }
-    expect(result.text).toMatch(/\d+ images? of the lines above follows?/);
+    expect(result.text).toMatch(/\d+ images? of these lines follows? after the text/);
+    const labels = result.content.filter((block) => block.type === "text").slice(1);
+    expect(labels).toHaveLength(images.length);
+    for (const label of labels) {
+      expect(label.text).toMatch(/^Image at line \d+/);
+    }
+  });
+
+  it("reads a document that is longer than the output limit in parts that join to the whole text", async () => {
+    const long = documents.find((d) => d.text.length > 45_000);
+    if (!long) {
+      console.warn("skipped: no document longer than 45,000 characters");
+      return;
+    }
+    const lines = long.text.replace(/\r?\n$/, "").split("\n");
+    const parts: string[] = [];
+    let offset = 1;
+    for (let i = 0; i < 20 && offset <= lines.length; i++) {
+      const result = await liveTool("read_document", { document: long.urlId, offset });
+      expect(result.isError, result.text).toBe(false);
+      parts.push(body(result.text));
+      const next = /Continue with offset=(\d+)\./.exec(result.text);
+      if (!next) {
+        break;
+      }
+      offset = Number(next[1]);
+    }
+    expect(parts.length).toBeGreaterThan(1);
+    expect(parts.join("\n")).toBe(lines.join("\n"));
   });
 
   it("reads drafts and explains an unknown document", async () => {

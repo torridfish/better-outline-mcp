@@ -183,7 +183,7 @@ describe("browse_collections with a document", () => {
   it("shows the tree below a document, and where the document is", async () => {
     const result = await browse({ document: "https://outline.example.com/doc/note-xx1Ea07nhJ" });
     expect(result.text).toBe(["[xx1Ea07nhJ] note (in: music › guitar)", "1 document below, showing all levels:", "- [cOEBRahSNV] 2026-11-28"].join("\n"));
-    expect(paths(result).sort()).toEqual(["collections.documents", "collections.list", "documents.info"]);
+    expect(paths(result).sort()).toEqual(["collections.documents", "collections.info", "documents.info"]);
   });
 
   it("limits the depth below a document", async () => {
@@ -232,7 +232,7 @@ describe("browse_collections with a document", () => {
     tree[0]!.title = "";
     const result = await browse(
       { document: "mKdTAojAQw" },
-      { "/api/collections.list": listWith([{ ...collections[0], name: "mu\nsic" }]), "/api/collections.documents": () => tree },
+      { "/api/collections.info": () => jsonResponse(200, { data: { ...collections[0], name: "mu\nsic" } }), "/api/collections.documents": () => tree },
     );
     expect(result.text.split("\n")[0]).toBe("[mKdTAojAQw] guitar (in: mu sic › (untitled))");
   });

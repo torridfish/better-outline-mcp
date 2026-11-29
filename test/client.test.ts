@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { abortableSleep, OutlineApiError, OutlineClient, retryAfterSeconds } from "../src/outline/client.js";
+import { abortableSleep, OutlineApiError, OutlineClient, retryAfterSeconds, UnsupportedTypeError } from "../src/outline/client.js";
 import { fakeOutline, jsonResponse, testConfig } from "./helpers.js";
 
 describe("OutlineClient.post", () => {
@@ -237,6 +237,56 @@ describe("OutlineClient.download", () => {
   it("refuses a redirect without a location", async () => {
     const outline = fakeOutline({ "/api/attachments.redirect": () => new Response(null, { status: 302 }) });
     await expect(new OutlineClient(testConfig, "tok", { fetch: outline.fetch }).download(id, 100)).rejects.toMatchObject({ code: "invalid_response" });
+  });
+
+  it("resolves a relative redirect of the storage against the storage URL, never against Outline", async () => {
+    const outline = fakeOutline({
+      "/api/attachments.redirect": redirect("https://bucket.s3.example.com/a/b.png"),
+      "/a/b.png": redirect("/internal-path"),
+      "/internal-path": file(),
+    });
+    await new OutlineClient(testConfig, "tok", { fetch: outline.fetch }).download(id, 100);
+    expect(outline.calls.map((call) => call.url)).toEqual([
+      "http://outline:3000/api/attachments.redirect",
+      "https://bucket.s3.example.com/a/b.png",
+      "https://bucket.s3.example.com/internal-path",
+    ]);
+  });
+
+  it("does not use the internal URL after the chain left Outline, also when the storage redirects to the Outline origin", async () => {
+    const outline = fakeOutline({
+      "/api/attachments.redirect": redirect("https://bucket.s3.example.com/x"),
+      "/x": redirect("https://outline.example.com/api/files.get?sig=1"),
+      "/api/files.get": file(),
+    });
+    await new OutlineClient(testConfig, "tok", { fetch: outline.fetch }).download(id, 100);
+    expect(outline.calls[2]!.url).toBe("https://outline.example.com/api/files.get?sig=1");
+    expect(outline.calls[2]!.headers).toEqual({});
+  });
+
+  it("does not follow a 3xx status that is not a redirect", async () => {
+    const outline = fakeOutline({ "/api/attachments.redirect": () => new Response(null, { status: 304, headers: { location: "/x" } }) });
+    await expect(new OutlineClient(testConfig, "tok", { fetch: outline.fetch }).download(id, 100)).rejects.toMatchObject({ status: 304 });
+    expect(outline.calls).toHaveLength(1);
+  });
+
+  it("refuses a malformed redirect location with an API error", async () => {
+    const outline = fakeOutline({ "/api/attachments.redirect": redirect("http://[bad") });
+    await expect(new OutlineClient(testConfig, "tok", { fetch: outline.fetch }).download(id, 100)).rejects.toMatchObject({ code: "invalid_response" });
+  });
+
+  it("does not call onUnauthorized when the storage answers 401", async () => {
+    const onUnauthorized = vi.fn();
+    const outline = fakeOutline({ "/api/attachments.redirect": redirect("https://bucket.s3.example.com/f.png"), "/f.png": () => new Response("expired", { status: 401 }) });
+    await expect(new OutlineClient(testConfig, "tok", { fetch: outline.fetch, onUnauthorized }).download(id, 100)).rejects.toMatchObject({ status: 401 });
+    expect(onUnauthorized).not.toHaveBeenCalled();
+  });
+
+  it("refuses a type that is not allowed without reading the body", async () => {
+    const outline = fakeOutline({ "/api/attachments.redirect": redirect("/api/files.get"), "/api/files.get": file({ "content-type": "application/pdf" }) });
+    const error = await new OutlineClient(testConfig, "tok", { fetch: outline.fetch }).download(id, 100, new Set(["image/png"])).catch((e) => e);
+    expect(error).toBeInstanceOf(UnsupportedTypeError);
+    expect(error.mimeType).toBe("application/pdf");
   });
 
   it("reports an error status, and calls onUnauthorized for 401", async () => {

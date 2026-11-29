@@ -291,18 +291,26 @@ describe("search_documents output", () => {
 
   it("still returns results when the breadcrumb lookup fails", async () => {
     const result = await search(
-      { "/api/documents.list": page([document()], 1), "/api/collections.list": () => jsonResponse(500, { error: "x", message: "boom" }) },
+      { "/api/documents.list": page([document()], 1), "/api/collections.info": () => jsonResponse(500, { error: "x", message: "boom" }) },
       {},
     );
     expect(result.isError).toBe(false);
     expect(result.text).toContain("[cOEBRahSNV] 2026-11-28\n  updated 2026-11-29 | rev 24");
   });
 
-  it("loads the collection list and each tree once for many results", async () => {
+  it("reads one collection and one tree for many results in the same collection", async () => {
     const docs = Array.from({ length: 10 }, (_, i) => document({ title: `doc ${i}` }));
     const result = await search({ "/api/documents.list": page(docs, 10) }, {});
-    expect(result.calls.filter((call) => call.url.endsWith("collections.list"))).toHaveLength(1);
+    expect(result.calls.filter((call) => call.url.endsWith("collections.info"))).toHaveLength(1);
+    expect(result.calls.filter((call) => call.url.endsWith("collections.list"))).toHaveLength(0);
     expect(result.calls.filter((call) => call.url.endsWith("collections.documents"))).toHaveLength(1);
+  });
+
+  it("loads the collection list once for results in more than 3 collections", async () => {
+    const docs = ["c1", "c2", "c3", "c4", "c5"].map((collectionId) => document({ collectionId, parentDocumentId: null }));
+    const result = await search({ "/api/documents.list": page(docs, 5) }, {});
+    expect(result.calls.filter((call) => call.url.endsWith("collections.list"))).toHaveLength(1);
+    expect(result.calls.filter((call) => call.url.endsWith("collections.info"))).toHaveLength(0);
   });
 
   it("shows an untitled document", async () => {
@@ -378,8 +386,8 @@ describe("search_documents and tokens", () => {
 
     expect(new Set(outline.calls.slice(0, afterAlice).map((call) => call.headers.authorization))).toEqual(new Set(["Bearer alice"]));
     expect(new Set(outline.calls.slice(afterAlice).map((call) => call.headers.authorization))).toEqual(new Set(["Bearer bob"]));
-    // Bob's request loaded the collections again: nothing is shared between users.
-    expect(outline.calls.slice(afterAlice).filter((call) => call.url.endsWith("collections.list"))).toHaveLength(1);
+    // Bob's request looked up the collection again: nothing is shared between users.
+    expect(outline.calls.slice(afterAlice).filter((call) => call.url.endsWith("collections.info"))).toHaveLength(1);
   });
 
   it("makes the next request fail with 401 after Outline answered 401 to a tool call", async () => {

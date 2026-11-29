@@ -35,6 +35,16 @@ export class OutlineApiError extends Error {
   }
 }
 
+/** A downloaded file has a type that the caller does not accept. */
+export class UnsupportedTypeError extends Error {
+  constructor(readonly mimeType: string) {
+    super(`the file has the type ${mimeType}`);
+    this.name = "UnsupportedTypeError";
+  }
+}
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
 export type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
 
 export interface OutlineClientOptions {
@@ -186,12 +196,18 @@ export class OutlineClient {
    * Downloads an attachment that is stored in Outline.
    *
    * Outline answers `attachments.redirect` with a redirect to a signed URL: on its own origin for local
-   * storage, or on the storage service. The access token is sent to Outline only, never to the signed URL.
+   * storage, or on the storage service. The access token is sent to `attachments.redirect` only, never
+   * to a redirect target. A target on the Outline origin is fetched through the internal URL only while the
+   * chain has not left Outline: a storage service cannot send this server to the internal network.
    *
-   * @throws OutlineApiError when Outline refuses, and Error when the file is larger than `maxBytes`.
+   * @param allowedTypes when given, a file of another type is refused before its body is read.
+   * @throws OutlineApiError when Outline or the storage refuses, UnsupportedTypeError for a refused type,
+   *   and Error when the file is larger than `maxBytes`.
    */
-  async download(attachmentId: string, maxBytes: number): Promise<{ bytes: Uint8Array; mimeType: string }> {
+  async download(attachmentId: string, maxBytes: number, allowedTypes?: ReadonlySet<string>): Promise<{ bytes: Uint8Array; mimeType: string }> {
     const endpoint = "attachments.redirect";
+    let current = new URL(`/api/${endpoint}`, this.config.publicUrl);
+    let onOutline = true;
     let response = await this.fetchImpl(`${this.config.internalUrl}/api/${endpoint}`, {
       method: "POST",
       headers: {
@@ -203,16 +219,24 @@ export class OutlineClient {
       redirect: "manual",
       signal: this.requestSignal(),
     });
+    // Only this first response carries the result of the token check.
+    if (response.status === 401) {
+      this.onUnauthorized?.();
+    }
 
-    // At most 3 redirects, each one checked.
-    for (let hop = 0; hop < 3 && response.status >= 300 && response.status < 400; hop++) {
+    for (let hop = 0; hop < 3 && REDIRECT_STATUSES.has(response.status); hop++) {
       const location = response.headers.get("location");
       await response.body?.cancel();
-      if (!location) {
-        throw new OutlineApiError(endpoint, response.status, "invalid_response", "Outline sent a redirect without a location");
+      let target: URL;
+      try {
+        target = new URL(location ?? "", current);
+      } catch {
+        throw new OutlineApiError(endpoint, response.status, "invalid_response", "The attachment download sent a malformed redirect");
       }
-      const target = new URL(location, this.config.publicUrl);
-      if (target.origin === this.config.publicUrl) {
+      if (!location) {
+        throw new OutlineApiError(endpoint, response.status, "invalid_response", "The attachment download sent a redirect without a location");
+      }
+      if (onOutline && target.origin === this.config.publicUrl) {
         // Local storage. Use the internal URL, as for all calls to Outline.
         response = await this.fetchImpl(`${this.config.internalUrl}${target.pathname}${target.search}`, {
           method: "GET",
@@ -221,18 +245,22 @@ export class OutlineClient {
           signal: this.requestSignal(),
         });
       } else if (target.protocol === "https:") {
+        onOutline = false;
         response = await this.fetchImpl(target.href, { method: "GET", redirect: "manual", signal: this.requestSignal() });
       } else {
-        throw new OutlineApiError(endpoint, response.status, "invalid_response", "Outline sent a redirect to a URL that is not HTTPS");
+        throw new OutlineApiError(endpoint, response.status, "invalid_response", "The attachment download sent a redirect to a URL that is not HTTPS");
       }
+      current = target;
     }
 
     if (!response.ok) {
-      if (response.status === 401) {
-        this.onUnauthorized?.();
-      }
       await response.body?.cancel();
       throw new OutlineApiError(endpoint, response.status, `http_${response.status}`, `The attachment download answered HTTP ${response.status}`);
+    }
+    const mimeType = (response.headers.get("content-type") ?? "application/octet-stream").split(";")[0]!.trim().toLowerCase();
+    if (allowedTypes && !allowedTypes.has(mimeType)) {
+      await response.body?.cancel();
+      throw new UnsupportedTypeError(mimeType);
     }
     const tooLarge = () => new Error(`the file is larger than ${Math.floor(maxBytes / 1024 / 1024)} MB`);
     const declared = Number(response.headers.get("content-length"));
@@ -263,7 +291,6 @@ export class OutlineClient {
       bytes.set(chunk, position);
       position += chunk.byteLength;
     }
-    const mimeType = (response.headers.get("content-type") ?? "application/octet-stream").split(";")[0]!.trim().toLowerCase();
     return { bytes, mimeType };
   }
 

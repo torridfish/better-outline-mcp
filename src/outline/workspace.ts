@@ -72,9 +72,49 @@ export class Workspace {
     return Array.isArray(ability) ? ability.length > 0 : ability;
   }
 
-  /** @returns the collection with this UUID, or undefined when the user cannot read it. */
+  private readonly collectionInfo = new Map<string, Promise<OutlineCollection | undefined>>();
+
+  /**
+   * The collection with this UUID, or undefined when the user cannot read it.
+   * Uses the list when it is loaded, and otherwise one `collections.info` call per collection.
+   */
   async collection(id: string): Promise<OutlineCollection | undefined> {
-    return this.extraCollections.get(id) ?? (await this.collections()).find((collection) => collection.id === id);
+    const extra = this.extraCollections.get(id);
+    if (extra) {
+      return extra;
+    }
+    if (this.collectionsPromise) {
+      return (await this.collectionsPromise).find((collection) => collection.id === id);
+    }
+    let promise = this.collectionInfo.get(id);
+    if (!promise) {
+      promise = this.client
+        .post<OutlineCollection>("collections.info", { id })
+        .then((response) => {
+          this.rememberPolicies(response.policies);
+          this.extraCollections.set(response.data.id, response.data);
+          return response.data;
+        })
+        .catch((error: unknown) => {
+          if (error instanceof OutlineApiError && (error.status === 403 || error.status === 404)) {
+            return undefined;
+          }
+          throw error;
+        });
+      this.collectionInfo.set(id, promise);
+    }
+    return promise;
+  }
+
+  /**
+   * Prepares the lookup of many collections: loads the list when more than 3 different collections are needed,
+   * because one list call is then cheaper than one call per collection.
+   */
+  async prepareCollections(ids: Array<string | null | undefined>): Promise<void> {
+    const unknown = new Set(ids.filter((id): id is string => Boolean(id) && !this.extraCollections.has(id!)));
+    if (unknown.size > 3) {
+      await this.collections().catch(() => undefined);
+    }
   }
 
   /**

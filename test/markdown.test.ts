@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { findSection, normalizeHeading, parseHeadings, splitLines } from "../src/outline/markdown.js";
+import { codeLines, findSection, headingLabel, normalizeHeading, parseHeadings, splitLines } from "../src/outline/markdown.js";
 
 const doc = splitLines(
   [
@@ -27,7 +27,8 @@ describe("splitLines", () => {
     ["a", ["a"]],
     ["a\n", ["a"]],
     ["a\n\n", ["a", ""]],
-    ["a\r\nb\r\n", ["a", "b"]],
+    // "\r" stays in the line, so that joining with "\n" gives the text back.
+    ["a\r\nb\r\n", ["a\r", "b\r"]],
     ["\n", [""]],
   ])("splits %j", (text, lines) => {
     expect(splitLines(text)).toEqual(lines);
@@ -49,6 +50,14 @@ describe("parseHeadings", () => {
   it("ignores headings in fenced code, also with longer and tilde fences", () => {
     const lines = splitLines(["````md", "```", "# inside", "```", "# still inside", "````", "~~~", "## tilde", "```", "~~~", "## real"].join("\n"));
     expect(parseHeadings(lines).map((h) => h.text)).toEqual(["real"]);
+  });
+
+  it("does not open a fence for a line that starts with an inline code span", () => {
+    expect(parseHeadings(["```foo``` bar", "## Real Heading", "text"]).map((h) => h.text)).toEqual(["Real Heading"]);
+  });
+
+  it("closes a fence that has trailing spaces, and reads CRLF headings", () => {
+    expect(parseHeadings(["```", "# in", "```   ", "## out\r"]).map((h) => h.text)).toEqual(["out"]);
   });
 
   it("treats an unclosed fence as code to the end", () => {
@@ -79,12 +88,26 @@ describe("parseHeadings", () => {
   });
 });
 
+describe("codeLines", () => {
+  it("marks fence lines and the lines between them", () => {
+    expect(codeLines(["a", "```js", "x", "```", "b", "~~~", "y"])).toEqual([false, true, true, true, false, true, true]);
+  });
+});
+
+describe("headingLabel", () => {
+  it("names an empty heading", () => {
+    expect(headingLabel("")).toBe("(empty heading)");
+    expect(headingLabel("Intro")).toBe("Intro");
+  });
+});
+
 describe("normalizeHeading", () => {
   it.each([
     ["  The **GCG** `family`  ", "the gcg family"],
     ["## Search   space", "search space"],
     ["Snake\\_case \\[x\\]", "snakecase [x]"],
     ["~~Old~~ _New_", "old new"],
+    ["[Paper \\[A\\]](https://x.example/a) notes", "paper [a] notes"],
   ])("normalizes %j", (input, expected) => {
     expect(normalizeHeading(input)).toBe(expected);
   });
@@ -119,9 +142,36 @@ describe("findSection", () => {
     expect(line("Methods > Details")).toBe("none");
   });
 
-  it("falls back to a unique heading that contains the name", () => {
-    expect(line("Eval")).toBe(10);
-    expect(line("e")).toEqual([3, 5, 10, 11, 13]);
+  it("never matches a heading that only contains the name", () => {
+    expect(line("Eval")).toBe("none");
+    expect(findSection(parseHeadings(["## Non-Goals"]), "Goals")).toEqual({ kind: "none" });
+  });
+
+  it("matches the exact nearest ancestors before ancestors that skip levels", () => {
+    const h = parseHeadings(["## Methods", "### Results", "x", "### Experiments", "#### Results"]);
+    expect(findSection(h, "Methods > Results")).toMatchObject({ kind: "found", heading: { line: 2 } });
+    expect(findSection(h, "Experiments > Results")).toMatchObject({ kind: "found", heading: { line: 5 } });
+    expect(findSection(h, "Methods > Experiments > Results")).toMatchObject({ kind: "found", heading: { line: 5 } });
+  });
+
+  it("matches a path below a higher heading by its nearest ancestors", () => {
+    const h = parseHeadings(["# Top", "## Methods", "### Results", "### Experiments", "#### Results"]);
+    expect(findSection(h, "Methods > Results")).toMatchObject({ kind: "found", heading: { line: 3 } });
+  });
+
+  it("reports a literal heading and a path with the same name as ambiguous", () => {
+    const h = parseHeadings(["## A", "### B", "## A > B"]);
+    const match = findSection(h, "A > B");
+    expect(match.kind).toBe("ambiguous");
+    expect(match.kind === "ambiguous" && match.candidates.map((c) => c.line)).toEqual([2, 3]);
+  });
+
+  it("compares the label of a linked heading, not its URL", () => {
+    const h = parseHeadings(["## [Paper A](https://arxiv.org/abs/2506.09935)", "### Results", "## LEO-VL Comparison"]);
+    expect(findSection(h, "Paper A")).toMatchObject({ kind: "found", heading: { line: 1 } });
+    expect(findSection(h, "Paper A > Results")).toMatchObject({ kind: "found", heading: { line: 2 } });
+    expect(findSection(h, "2506.09935")).toEqual({ kind: "none" });
+    expect(findSection(h, "LEO-VL")).toEqual({ kind: "none" });
   });
 
   it("prefers an equal heading to a heading that only contains the name", () => {
