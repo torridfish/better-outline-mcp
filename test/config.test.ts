@@ -7,7 +7,7 @@ describe("loadConfig", () => {
       publicUrl: "https://outline.example.com",
       internalUrl: "https://outline.example.com",
       mcpPath: "/mcp",
-      legacyPath: "/mcp0",
+      legacyPath: "",
       port: 8787,
       maxBodyBytes: 16 * 1024 * 1024,
     });
@@ -19,7 +19,7 @@ describe("loadConfig", () => {
         OUTLINE_PUBLIC_URL: "https://outline.example.com",
         OUTLINE_INTERNAL_URL: "http://outline:3000",
         MCP_PATH: "/mcp2",
-        LEGACY_MCP_PATH: "",
+        LEGACY_MCP_PATH: "/old",
         PORT: "9000",
         MAX_BODY_BYTES: "2048",
       }),
@@ -27,7 +27,7 @@ describe("loadConfig", () => {
       publicUrl: "https://outline.example.com",
       internalUrl: "http://outline:3000",
       mcpPath: "/mcp2",
-      legacyPath: "",
+      legacyPath: "/old",
       port: 9000,
       maxBodyBytes: 2048,
     });

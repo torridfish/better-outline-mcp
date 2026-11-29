@@ -43,7 +43,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const publicUrl = origin("OUTLINE_PUBLIC_URL", publicRaw);
   const internalUrl = env.OUTLINE_INTERNAL_URL ? origin("OUTLINE_INTERNAL_URL", env.OUTLINE_INTERNAL_URL) : publicUrl;
   const mcpPath = path("MCP_PATH", env.MCP_PATH ?? "/mcp");
-  const legacyPath = path("LEGACY_MCP_PATH", env.LEGACY_MCP_PATH ?? "/mcp0");
+  const legacyPath = path("LEGACY_MCP_PATH", env.LEGACY_MCP_PATH ?? "");
   if (mcpPath === "") {
     throw new Error("MCP_PATH must not be empty");
   }

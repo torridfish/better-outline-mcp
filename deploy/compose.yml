@@ -13,7 +13,7 @@ services:
       OUTLINE_PUBLIC_URL: ${OUTLINE_PUBLIC_URL:?set OUTLINE_PUBLIC_URL in deploy/.env}
       OUTLINE_INTERNAL_URL: ${OUTLINE_INTERNAL_URL:-http://outline:3000}
       MCP_PATH: ${MCP_PATH:-/mcp}
-      LEGACY_MCP_PATH: ${LEGACY_MCP_PATH-/mcp0}
+      LEGACY_MCP_PATH: ${LEGACY_MCP_PATH-}
       PORT: "8787"
     networks:
       - outline

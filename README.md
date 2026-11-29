@@ -8,7 +8,6 @@ Status: all 15 tools are implemented and tested against Outline 1.13.0.
 
 - The server runs next to a self-hosted Outline instance and replaces the `/mcp` path of that instance.
 - Authentication does not change. Outline stays the OAuth authorization server. This server checks each bearer token with the Outline API (`auth.info`) and uses the same token for all API calls, so each user keeps their own permissions. The server stores no credentials.
-- The MCP server that is built into Outline stays available on a second path (default `/mcp0`).
 
 ## Tools
 
@@ -43,7 +42,7 @@ For the differences from the MCP server that is built into Outline (the tool map
 | `OUTLINE_PUBLIC_URL` | yes | | Public origin of the Outline instance |
 | `OUTLINE_INTERNAL_URL` | no | `OUTLINE_PUBLIC_URL` | Base URL that this server uses to call Outline |
 | `MCP_PATH` | no | `/mcp` | Path of this server |
-| `LEGACY_MCP_PATH` | no | `/mcp0` | Path that proxies to the built-in Outline MCP server. An empty value disables the proxy |
+| `LEGACY_MCP_PATH` | no | (empty) | Optional second path that proxies to the MCP server built into Outline. Empty: no proxy |
 | `PORT` | no | `8787` | Listen port |
 | `MAX_BODY_BYTES` | no | `16777216` | Largest request body that the server reads |
 
@@ -57,13 +56,16 @@ For the differences from the MCP server that is built into Outline (the tool map
 
 ### How it fits in
 
-```text
-MCP client ──> reverse proxy ──┬─ /mcp, /mcp0, /.well-known/oauth-protected-resource/mcp(0) ──> better-outline-mcp ──> Outline API
-                               └─ everything else ─────────────────────────────────────────────> Outline
+```mermaid
+flowchart LR
+    client["MCP client"] --> proxy["Reverse proxy"]
+    proxy -- "/mcp<br>/.well-known/oauth-protected-resource/mcp" --> server["better-outline-mcp"]
+    proxy -- "all other paths<br>(web app, API, OAuth)" --> outline["Outline"]
+    server -- "Outline API<br>with the user's token" --> outline
 ```
 
 - You do not change Outline. Outline stays the OAuth authorization server, so users sign in as they do for the built-in MCP server, and each user keeps their own permissions.
-- `/mcp` is served by this server. The built-in Outline MCP server stays available at `/mcp0` through this server.
+- `/mcp` is served by this server instead of the built-in Outline MCP server.
 - MCP clients that already use the built-in server at `/mcp` keep their sign-in, and get the new tools after the switch.
 
 ### Step 1: Check the Outline settings
@@ -105,9 +107,7 @@ Run it with a process manager (for example systemd), and use `http://127.0.0.1:8
 Send exactly these paths to this server, and keep the rule for Outline last:
 
 - `/mcp`
-- `/mcp0`
 - `/.well-known/oauth-protected-resource/mcp`
-- `/.well-known/oauth-protected-resource/mcp0`
 
 Do not send other paths, for example `/.well-known/oauth-authorization-server` or `/oauth/*`: Outline must answer them.
 
@@ -116,7 +116,7 @@ cloudflared (`config.yml`):
 ```yaml
 ingress:
   - hostname: outline.example.com
-    path: ^/(mcp0?|\.well-known/oauth-protected-resource/mcp0?)$
+    path: ^/(mcp|\.well-known/oauth-protected-resource/mcp)$
     service: http://better-outline-mcp:8787
   - hostname: outline.example.com
     service: http://outline:3000
@@ -126,7 +126,7 @@ ingress:
 nginx:
 
 ```nginx
-location ~ ^/(mcp0?|\.well-known/oauth-protected-resource/mcp0?)$ {
+location ~ ^/(mcp|\.well-known/oauth-protected-resource/mcp)$ {
     proxy_pass http://better-outline-mcp:8787;
     proxy_http_version 1.1;
     proxy_buffering off;
@@ -142,7 +142,7 @@ Caddy:
 
 ```caddyfile
 outline.example.com {
-    @mcp path /mcp /mcp0 /.well-known/oauth-protected-resource/mcp /.well-known/oauth-protected-resource/mcp0
+    @mcp path /mcp /.well-known/oauth-protected-resource/mcp
     handle @mcp {
         reverse_proxy better-outline-mcp:8787
     }
@@ -173,8 +173,6 @@ Use any MCP client that supports the Streamable HTTP transport and OAuth sign-in
 
 ```bash
 claude mcp add --transport http outline https://outline.example.com/mcp
-# Optional: the built-in Outline MCP server
-claude mcp add --transport http outline-builtin https://outline.example.com/mcp0
 ```
 
 Then sign in when the client asks (in Claude Code, with `/mcp`).
@@ -195,7 +193,6 @@ A client without OAuth can send an Outline API key instead: `Authorization: Bear
 | HTTP 502 "Outline could not check the access token" | `OUTLINE_INTERNAL_URL` does not reach Outline. Check it from the container or the host of this server. |
 | HTTP 403 "Invalid Origin" | The client sends an `Origin` header of another site. A browser-based client must run on the Outline origin. |
 | HTTP 403 "MCP access is turned off for this Outline workspace" | A workspace admin turned off external MCP clients in the Outline settings. A change of this setting, or of the MCP guidance, can take up to 60 seconds to apply. |
-| `/mcp0` answers 404 | `LEGACY_MCP_PATH` is empty, or the rule of step 3 does not include `/mcp0`. |
 
 ## Development
 
