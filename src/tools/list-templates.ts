@@ -1,0 +1,97 @@
+import { z } from "zod";
+import { prosemirrorToMarkdown } from "../outline/prosemirror-markdown.js";
+import type { ProsemirrorNode } from "../outline/prosemirror.js";
+import type { OutlineUserRef } from "../outline/types.js";
+import { shortId } from "../outline/workspace.js";
+import { displayTitle, isoDate, plural } from "./format.js";
+import { guarded, ok, ToolInputError } from "./result.js";
+import type { ToolContext, ToolRegistrar } from "./types.js";
+import { parseReference } from "../outline/ids.js";
+
+export interface OutlineTemplate {
+  id: string;
+  url: string;
+  urlId?: string;
+  title: string;
+  data?: ProsemirrorNode | null;
+  collectionId: string | null;
+  updatedAt: string;
+  updatedBy?: OutlineUserRef | null;
+  publishedAt?: string | null;
+}
+
+const inputSchema = z.object({
+  template: z.string().optional().describe("Show the content of this template as markdown: its id in [brackets]. Omit to list templates."),
+  collection: z.string().optional().describe("List only the templates of this collection: its id or URL."),
+  query: z.string().optional().describe("List only templates whose title contains these words."),
+  limit: z.coerce.number().int().min(1).max(100).optional().describe("Maximum number of templates to list. Default 25."),
+  offset: z.coerce.number().int().min(0).optional().describe("Number of templates to skip, for the next page. Default 0."),
+});
+
+type Input = z.infer<typeof inputSchema>;
+
+async function scope(template: OutlineTemplate, context: ToolContext): Promise<string> {
+  if (!template.collectionId) {
+    return "workspace";
+  }
+  const collection = await context.workspace.collection(template.collectionId).catch(() => undefined);
+  return collection ? `collection ${displayTitle(collection.name)}` : "collection";
+}
+
+async function showTemplate(reference: string, context: ToolContext): Promise<string> {
+  const id = parseReference("document", reference);
+  const template = (await context.client.post<OutlineTemplate>("templates.info", { id })).data;
+  const markdown = prosemirrorToMarkdown(template.data);
+  return [
+    `[${shortId(template)}] ${displayTitle(template.title)} | ${await scope(template, context)} | updated ${isoDate(template.updatedAt)}${template.publishedAt === null ? " | draft" : ""}`,
+    "To use it: create_document with template set to this id. The content below is converted from the stored format and can differ in details.",
+    "---",
+    markdown || "(the template is empty)",
+  ].join("\n");
+}
+
+async function listTemplates(input: Input, context: ToolContext): Promise<string> {
+  const limit = input.limit ?? 25;
+  const offset = input.offset ?? 0;
+  const body: Record<string, unknown> = { limit, offset, sort: "title", direction: "ASC" };
+  if (input.collection?.trim()) {
+    body.collectionId = (await context.workspace.resolveCollection(input.collection)).id;
+  }
+  if (input.query?.trim()) {
+    body.query = input.query.trim();
+  }
+  const response = await context.client.post<OutlineTemplate[]>("templates.list", body);
+  const templates = response.data;
+  const total = response.pagination?.total;
+  if (templates.length === 0) {
+    return offset > 0 ? `No templates at offset ${offset}.` : "No templates match.";
+  }
+  await context.workspace.prepareCollections(templates.map((template) => template.collectionId));
+  const lines = await Promise.all(templates.map(async (template) => `[${shortId(template)}] ${displayTitle(template.title)} | ${await scope(template, context)} | updated ${isoDate(template.updatedAt)}`));
+  const more = total !== undefined && offset + templates.length < total ? ` Use offset=${offset + templates.length} for the next page.` : "";
+  const head = total !== undefined ? `${plural(total, "template")}.${more}` : `${plural(templates.length, "template")}.`;
+  return [head, ...lines, "", "Give template to see the content of one."].join("\n");
+}
+
+export const registerListTemplates: ToolRegistrar = (server, context) => {
+  server.registerTool(
+    "list_templates",
+    {
+      title: "List templates",
+      description: "Lists the document templates that the user can use, or shows the content of one template as markdown. To create a document from a template, give its id to create_document.",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      inputSchema,
+    },
+    guarded(async (input: Input) => {
+      const template = input.template?.trim();
+      if (template) {
+        const extra = (["collection", "query", "limit", "offset"] as const).filter((name) => input[name] !== undefined && input[name] !== "");
+        if (extra.length > 0) {
+          throw new ToolInputError(`template shows one template and does not accept: ${extra.join(", ")}. Remove them, or remove template to list templates.`);
+        }
+        return ok(await showTemplate(template, context));
+      }
+      return ok(await listTemplates(input, context));
+    }),
+  );
+};

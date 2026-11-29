@@ -13,6 +13,23 @@ export class ToolInputError extends Error {
 /** Endpoints that only read. An access token with the "read" scope is enough for them. */
 const READ_ENDPOINT = /\.(info|list|search|search_titles|documents|deleted|drafts|archived|redirect|export)$/;
 
+/** Which tool gives current ids for the resource of an endpoint. */
+function notFoundHint(endpoint: string): string {
+  const [resource] = endpoint.split(".");
+  switch (resource) {
+    case "templates":
+      return "Use list_templates to get a current id.";
+    case "comments":
+      return "Use list_comments to get a current id.";
+    case "revisions":
+      return "Use read_history to get a current id.";
+    case "users":
+      return "Use list_users to get a current id.";
+    default:
+      return "Use search_documents or browse_collections to get a current id.";
+  }
+}
+
 export function ok(text: string, structuredContent?: Record<string, unknown>): CallToolResult {
   return {
     content: [{ type: "text", text }],
@@ -40,7 +57,7 @@ export function describeError(error: unknown): string {
         return `Outline refused access (${error.endpoint}: ${error.message}). Possible causes: ${causes}.${scope}`;
       }
       case 404:
-        return `Outline did not find the resource (${error.endpoint}). Check the id. Use search_documents or browse_collections to get a current id.`;
+        return `Outline did not find the resource (${error.endpoint}). Check the id. ${notFoundHint(error.endpoint)}`;
       case 409:
         return `Conflict: ${error.message}`;
       case 429:
