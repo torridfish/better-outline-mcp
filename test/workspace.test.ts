@@ -16,8 +16,10 @@ describe("Workspace", () => {
     const { outline, workspace } = setup();
     expect(await workspace.collections()).toEqual(collections);
     expect((await workspace.collection(ids.school))?.name).toBe("school");
-    expect(await workspace.collection(ids.gcg)).toBeUndefined();
     expect(paths(outline)).toEqual(["/api/collections.list"]);
+    // A collection that is not in the list (for example an archived one) is asked for once.
+    expect(await workspace.collection(ids.gcg)).toBeUndefined();
+    expect(paths(outline)).toEqual(["/api/collections.list", "/api/collections.info"]);
   });
 
   it.each([

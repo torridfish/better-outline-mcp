@@ -84,7 +84,11 @@ export class Workspace {
       return extra;
     }
     if (this.collectionsPromise) {
-      return (await this.collectionsPromise).find((collection) => collection.id === id);
+      const listed = (await this.collectionsPromise.catch(() => [] as OutlineCollection[])).find((collection) => collection.id === id);
+      if (listed) {
+        return listed;
+      }
+      // Not in the list: for example an archived collection. Ask for it below.
     }
     let promise = this.collectionInfo.get(id);
     if (!promise) {

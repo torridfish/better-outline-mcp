@@ -307,8 +307,13 @@ describe("search_documents output", () => {
   });
 
   it("loads the collection list once for results in more than 3 collections", async () => {
-    const docs = ["c1", "c2", "c3", "c4", "c5"].map((collectionId) => document({ collectionId, parentDocumentId: null }));
-    const result = await search({ "/api/documents.list": page(docs, 5) }, {});
+    const five = ["c1", "c2", "c3", "c4", "c5"];
+    const docs = five.map((collectionId) => document({ collectionId, parentDocumentId: null }));
+    const result = await search(
+      { "/api/documents.list": page(docs, 5), "/api/collections.list": () => five.map((id) => ({ id, url: "", urlId: `Coll${id}000000`, name: id })) },
+      {},
+    );
+    expect(result.text.match(/in: c\d \|/g)).toHaveLength(5);
     expect(result.calls.filter((call) => call.url.endsWith("collections.list"))).toHaveLength(1);
     expect(result.calls.filter((call) => call.url.endsWith("collections.info"))).toHaveLength(0);
   });

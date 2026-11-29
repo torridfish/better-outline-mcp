@@ -436,3 +436,24 @@ describe("findImages", () => {
     expect(findImages("no images here", publicUrl)).toEqual({ images: [], others: 0 });
   });
 });
+
+describe("read_document images in a range that starts inside a code block", () => {
+  it("skips the example image in the code and loads the real image after it", async () => {
+    const a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const text = ["```md", "example:", `![x](/api/attachments.redirect?id=${a})`, "```", `![real](/api/attachments.redirect?id=${b})`].join("\n");
+    const result = await callTool(
+      {
+        ...workspaceRoutes,
+        "/api/documents.info": () => document({ text }),
+        "/api/attachments.redirect": (body: { id: string }) => new Response(null, { status: 302, headers: { location: `/api/files.get?sig=${body.id}` } }),
+        "/api/files.get": () => new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": "image/png" } }),
+      },
+      "read_document",
+      { document: "cOEBRahSNV", offset: 2, include_images: true },
+    );
+    const ids = result.calls.filter((call) => call.url.endsWith("/api/attachments.redirect")).map((call) => (call.body as { id: string }).id);
+    expect(ids).toEqual([b]);
+    expect(result.raw.result.content[1].text).toBe('Image at line 5, "real":');
+  });
+});

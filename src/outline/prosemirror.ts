@@ -1,77 +1,148 @@
+/** A mark of a ProseMirror text node, such as a link. */
+export interface ProsemirrorMark {
+  type?: string;
+  attrs?: Record<string, unknown>;
+}
+
 /** A node of a ProseMirror document, as Outline stores comments. */
 export interface ProsemirrorNode {
   type?: string;
   text?: string;
   attrs?: Record<string, unknown>;
+  marks?: ProsemirrorMark[];
   content?: ProsemirrorNode[];
 }
 
-const BLOCKS = new Set(["paragraph", "heading", "blockquote", "code_block", "code_fence", "list_item", "checkbox_item", "table_row", "hr"]);
+const INLINE = new Set(["text", "mention", "emoji", "br", "hard_break", "image"]);
+const LISTS = new Set(["bullet_list", "ordered_list", "checkbox_list"]);
+
+const str = (value: unknown): string => (typeof value === "string" ? value : "");
+
+function mention(attrs: Record<string, unknown> = {}): string {
+  const label = str(attrs.label).trim();
+  const href = str(attrs.href).trim();
+  const modelId = str(attrs.modelId).trim();
+  switch (attrs.type) {
+    case "date":
+      return label || modelId;
+    case "document":
+    case "collection":
+      return label ? `${label} (${attrs.type} ${modelId})` : modelId;
+    case "issue":
+    case "pull_request":
+    case "project":
+    case "url":
+      return href ? (label ? `[${label}](${href})` : href) : label;
+    default:
+      // A user or group.
+      return label ? (label.startsWith("@") ? label : `@${label}`) : "";
+  }
+}
 
 function inline(node: ProsemirrorNode): string {
   switch (node.type) {
-    case "text":
-      return node.text ?? "";
-    case "mention": {
-      const label = typeof node.attrs?.label === "string" ? node.attrs.label : "";
-      return label.startsWith("@") ? label : `@${label}`;
+    case "text": {
+      const text = node.text ?? "";
+      const href = str(node.marks?.find((mark) => mark.type === "link")?.attrs?.href).trim();
+      // A pasted URL is its own link text: do not write it twice.
+      return href && text.trim() !== href ? `[${text}](${href})` : text;
     }
+    case "mention":
+      return mention(node.attrs);
     case "emoji":
-      return typeof node.attrs?.["data-name"] === "string" ? `:${node.attrs["data-name"]}:` : "";
+      return str(node.attrs?.["data-name"]) ? `:${str(node.attrs?.["data-name"])}:` : "";
     case "br":
     case "hard_break":
       return "\n";
-    case "image":
-      return "(image)";
+    case "image": {
+      const alt = str(node.attrs?.alt).trim();
+      return alt ? `(image: ${alt})` : "(image)";
+    }
     default:
-      return (node.content ?? []).map(inline).join("");
+      return joinInline(node.content ?? []);
+  }
+}
+
+/** Joins inline nodes. An image gets a space on each side where the next text would touch it. */
+function joinInline(nodes: ProsemirrorNode[]): string {
+  let out = "";
+  nodes.forEach((node, index) => {
+    let piece = inline(node);
+    if (node.type === "image") {
+      if (out !== "" && !/\s$/.test(out)) {
+        piece = ` ${piece}`;
+      }
+      const next = nodes[index + 1];
+      if (next && !/^\s/.test(inline(next))) {
+        piece = `${piece} `;
+      }
+    }
+    out += piece;
+  });
+  return out;
+}
+
+const isInline = (node: ProsemirrorNode) => INLINE.has(node.type ?? "") || node.text !== undefined;
+
+function emitText(text: string, prefix: string, out: string[]): void {
+  if (text.trim() !== "") {
+    out.push(...text.split("\n").map((line) => `${prefix}${line}`));
   }
 }
 
 function blocks(node: ProsemirrorNode, prefix: string, out: string[]): void {
   const children = node.content ?? [];
-  switch (node.type) {
-    case "bullet_list":
-    case "ordered_list":
-    case "checkbox_list":
-      children.forEach((item, index) => {
-        const mark = node.type === "ordered_list" ? `${index + 1}. ` : node.type === "checkbox_list" ? (item.attrs?.checked ? "[x] " : "[ ] ") : "- ";
-        const before = out.length;
-        blocks(item, `${prefix}  `, out);
-        if (out.length > before) {
-          out[before] = `${prefix}${mark}${out[before]!.slice(prefix.length + 2)}`;
-        }
-      });
-      return;
-    case "doc":
-    case "list_item":
-    case "checkbox_item":
-    case "blockquote":
-    case "table":
-    case "table_row":
-      for (const child of children) {
-        if (BLOCKS.has(child.type ?? "") || child.type?.endsWith("_list") || child.type === "table") {
-          blocks(child, prefix, out);
-        } else {
-          const text = inline(child);
-          if (text.trim() !== "") {
-            out.push(`${prefix}${text}`);
-          }
-        }
+  if (LISTS.has(node.type ?? "")) {
+    const start = node.type === "ordered_list" && typeof node.attrs?.order === "number" ? node.attrs.order : 1;
+    children.forEach((item, index) => {
+      const mark = node.type === "ordered_list" ? `${start + index}. ` : node.type === "checkbox_list" ? (item.attrs?.checked ? "[x] " : "[ ] ") : "- ";
+      const before = out.length;
+      blocks(item, `${prefix}  `, out);
+      if (out.length > before) {
+        out[before] = `${prefix}${mark}${out[before]!.slice(prefix.length + 2)}`;
       }
-      return;
-    default: {
-      const text = inline(node);
-      if (text.trim() !== "") {
-        out.push(...text.split("\n").map((line) => `${prefix}${line}`));
-      }
+    });
+    return;
+  }
+  if (node.type === "table_row") {
+    const cells = children.map((cell) => {
+      const lines: string[] = [];
+      blocks(cell, "", lines);
+      return lines.join(" ");
+    });
+    emitText(cells.join(" | "), prefix, out);
+    return;
+  }
+  if (isInline(node)) {
+    emitText(inline(node), prefix, out);
+    return;
+  }
+  if (children.length > 0 && children.every(isInline)) {
+    emitText(joinInline(children), prefix, out);
+    return;
+  }
+  // A container: each child is a block, or a run of inline nodes.
+  let run: ProsemirrorNode[] = [];
+  const flush = () => {
+    if (run.length > 0) {
+      emitText(joinInline(run), prefix, out);
+      run = [];
+    }
+  };
+  for (const child of children) {
+    if (isInline(child)) {
+      run.push(child);
+    } else {
+      flush();
+      blocks(child, prefix, out);
     }
   }
+  flush();
 }
 
 /**
  * Converts a ProseMirror document into plain text, one line per block.
- * Formatting marks (bold, links) are dropped: the result is for reading, not for writing back.
+ * Formatting is dropped, except link targets, which are kept as markdown links.
  */
 export function prosemirrorToText(doc: ProsemirrorNode | null | undefined): string {
   if (!doc) {

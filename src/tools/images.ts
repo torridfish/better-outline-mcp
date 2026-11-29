@@ -33,10 +33,12 @@ const CODE_SPAN = /(`+)(?:(?!\1).)+?\1/g;
  * This server does not fetch other image URLs that a document names: they are only counted.
  *
  * @param firstLine the document line number of the first line of `markdown`.
+ * @param inCodeLines for each line of `markdown`, whether it is in a code block. Give it when `markdown`
+ *   is a part of a document, because a part can start inside a code block. Default: computed from `markdown`.
  */
-export function findImages(markdown: string, publicUrl: string, firstLine = 1): { images: ImageRef[]; others: number } {
+export function findImages(markdown: string, publicUrl: string, firstLine = 1, inCodeLines?: boolean[]): { images: ImageRef[]; others: number } {
   const lines = splitLines(markdown);
-  const inCode = codeLines(lines);
+  const inCode = inCodeLines ?? codeLines(lines);
   const images: ImageRef[] = [];
   let others = 0;
   lines.forEach((raw, index) => {
@@ -74,8 +76,8 @@ export function imageLabel(image: ImageRef): string {
  * Loads the images of a piece of markdown from Outline.
  * A failure for one image becomes a note and does not fail the others.
  */
-export async function loadImages(markdown: string, firstLine: number, context: ToolContext): Promise<{ images: LoadedImage[]; notes: string[] }> {
-  const { images: found, others } = findImages(markdown, context.publicUrl, firstLine);
+export async function loadImages(markdown: string, firstLine: number, context: ToolContext, inCodeLines?: boolean[]): Promise<{ images: LoadedImage[]; notes: string[] }> {
+  const { images: found, others } = findImages(markdown, context.publicUrl, firstLine, inCodeLines);
   const notes: string[] = [];
   if (others > 0) {
     notes.push(`${others} image${others === 1 ? " is" : "s are"} not stored in Outline and ${others === 1 ? "is" : "are"} not returned.`);

@@ -1,35 +1,20 @@
 import type { CallToolResult } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { findSection, headingLabel, parseHeadings, splitLines, type Heading } from "../outline/markdown.js";
+import { codeLines, findSection, headingLabel, parseHeadings, splitLines, type Heading } from "../outline/markdown.js";
 import type { OutlineDocument } from "../outline/types.js";
 import { shortId } from "../outline/workspace.js";
-import { displayTitle, documentStatus, isoDate, plural, truncate } from "./format.js";
+import { displayTitle, documentStatus, isoDate, OUTPUT_UNITS, plural, textCost, truncate, unitCost } from "./format.js";
 import { imageLabel, loadImages } from "./images.js";
 import { guarded, ToolInputError } from "./result.js";
 import type { ToolContext, ToolRegistrar } from "./types.js";
 
-/**
- * Upper limit for the document text in one result, in cost units: 1 for an ASCII character, 2 for other
- * characters below U+2E80, and 4 for CJK and later characters. 40,000 units are about 10,000 tokens
- * for English and for Chinese or Japanese text.
- */
-export const MAX_UNITS = 40_000;
+/** Upper limit for the document text in one result. See textCost. */
+export const MAX_UNITS = OUTPUT_UNITS;
 /** Upper limit for the number of headings in an outline. */
 export const MAX_OUTLINE_HEADINGS = 400;
 const MAX_LISTED_HEADINGS = 40;
 
-/** The cost of one code point, in the units of MAX_UNITS. */
-function unitCost(codePoint: number): number {
-  return codePoint < 0x80 ? 1 : codePoint < 0x2e80 ? 2 : 4;
-}
-
-export function textCost(text: string): number {
-  let cost = 0;
-  for (const char of text) {
-    cost += unitCost(char.codePointAt(0)!);
-  }
-  return cost;
-}
+export { textCost };
 
 const inputSchema = z.object({
   document: z.string().describe("The document: its id in [brackets] from another tool, or its URL."),
@@ -227,7 +212,9 @@ async function read(input: Input, context: ToolContext): Promise<CallToolResult>
 
   const content: CallToolResult["content"] = [];
   if (input.include_images) {
-    const loaded = await loadImages(taken.text, range.start, context);
+    // The code state of the first line comes from the whole document: a range can start inside a code block.
+    const inCode = codeLines(lines).slice(range.start - 1, taken.end);
+    const loaded = await loadImages(taken.text, range.start, context, inCode);
     if (loaded.images.length > 0) {
       notes.push(`${plural(loaded.images.length, "image")} of these lines ${loaded.images.length === 1 ? "follows" : "follow"} after the text, each with its line number.`);
     }

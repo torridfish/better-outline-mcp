@@ -2,9 +2,10 @@ import { z } from "zod";
 import { prosemirrorToText, type ProsemirrorNode } from "../outline/prosemirror.js";
 import type { OutlineUserRef } from "../outline/types.js";
 import { shortId } from "../outline/workspace.js";
-import { displayTitle, isoDate, plural, truncate } from "./format.js";
+import { displayTitle, isoDate, OUTPUT_UNITS, plural, textCost, truncate } from "./format.js";
 import { guarded, ok } from "./result.js";
 import type { ToolContext, ToolRegistrar } from "./types.js";
+import type { OutlineClient } from "../outline/client.js";
 
 /** Upper limit for the comments of one document that are read. */
 export const MAX_COMMENTS = 1000;
@@ -56,11 +57,31 @@ export function buildThreads(comments: OutlineComment[]): Thread[] {
   return [...threads.values()];
 }
 
+/**
+ * Whether a comment was edited after it was created.
+ * Resolving, unresolving and reactions do not change `updatedAt` of the first comment of a thread,
+ * but Outline copies a resolve or unresolve to the replies without that care, so for a reply a change
+ * close to the time of the resolve is not an edit.
+ */
+export function wasEdited(comment: OutlineComment): boolean {
+  const updated = Date.parse(comment.updatedAt ?? "");
+  const created = Date.parse(comment.createdAt);
+  if (!Number.isFinite(updated) || !Number.isFinite(created) || updated - created < 1000) {
+    return false;
+  }
+  if (comment.parentCommentId && comment.resolvedAt) {
+    const resolved = Date.parse(comment.resolvedAt);
+    if (Number.isFinite(resolved) && Math.abs(updated - resolved) < 5000) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function commentLines(comment: OutlineComment, indent: string, idLabel?: string): string[] {
   const text = truncate(prosemirrorToText(comment.data), MAX_COMMENT_CHARS) || "(empty)";
   const [first, ...rest] = text.split("\n");
-  // Only a later day counts as an edit: a resolve or a reaction also changes updatedAt, on the same day or later.
-  const edited = comment.updatedAt && isoDate(comment.updatedAt) > isoDate(comment.createdAt) ? `, edited ${isoDate(comment.updatedAt)}` : "";
+  const edited = wasEdited(comment) ? `, edited ${isoDate(comment.updatedAt)}` : "";
   const author = comment.createdBy?.name ? displayTitle(comment.createdBy.name) : "Unknown user";
   const head = `${indent}${author} (${isoDate(comment.createdAt)}${edited}${idLabel ? `, ${idLabel}` : ""}): ${first}`;
   return [head, ...rest.map((line) => `${indent}  ${line}`)];
@@ -69,7 +90,8 @@ function commentLines(comment: OutlineComment, indent: string, idLabel?: string)
 function threadBlock(thread: Thread): string {
   const { root } = thread;
   const state = root.resolvedAt ? `resolved ${isoDate(root.resolvedAt)}${root.resolvedBy?.name ? ` by ${displayTitle(root.resolvedBy.name)}` : ""}` : "unresolved";
-  const anchor = root.anchorText ? ` | on the text: "${truncate(root.anchorText.replace(/\s+/g, " ").trim(), 120)}"` : "";
+  const anchorText = (root.anchorText ?? "").replace(/\s+/g, " ").trim();
+  const anchor = anchorText ? ` | on the text: "${truncate(anchorText, 120)}"` : "";
   const lines = [`Thread ${root.id} | ${state}${anchor}`, ...commentLines(root, "  ")];
   for (const reply of thread.replies) {
     lines.push(...commentLines(reply, "    ", `reply ${reply.id}`));
@@ -77,33 +99,75 @@ function threadBlock(thread: Thread): string {
   return lines.join("\n");
 }
 
+/** Reads comments page by page, up to `max`. @returns the comments and the total that Outline reports. */
+async function readComments(client: OutlineClient, body: Record<string, unknown>, max: number): Promise<{ comments: OutlineComment[]; total?: number }> {
+  const comments: OutlineComment[] = [];
+  let total: number | undefined;
+  while (comments.length < max) {
+    const limit = Math.min(100, max - comments.length);
+    const page = await client.post<OutlineComment[]>("comments.list", { ...body, limit, offset: comments.length });
+    total ??= page.pagination?.total;
+    comments.push(...page.data);
+    if (page.data.length < limit || (total !== undefined && comments.length >= total)) {
+      break;
+    }
+  }
+  return { comments, total };
+}
+
 async function list(input: Input, context: ToolContext): Promise<string> {
   const document = await context.workspace.resolveDocument(input.document);
+  const status = input.status ?? "unresolved";
   // comments.list needs the UUID: with a url id it returns an empty list and no error.
-  const comments = await context.client.list<OutlineComment>("comments.list", { documentId: document.id, includeAnchorText: true, sort: "createdAt", direction: "ASC" }, MAX_COMMENTS);
+  const base = { documentId: document.id, includeAnchorText: true, sort: "createdAt", direction: "ASC" };
+  let { comments, total } = await readComments(context.client, base, MAX_COMMENTS);
+  let partial = false;
+  if (total !== undefined && total > comments.length) {
+    partial = true;
+    // Too many comments to read all. Read the selected status only: Outline gives replies the status of their thread.
+    if (status !== "all") {
+      comments = (await readComments(context.client, { ...base, statusFilter: [status] }, MAX_COMMENTS)).comments;
+    }
+  }
+
   const threads = buildThreads(comments);
   const unresolved = threads.filter((thread) => !thread.root.resolvedAt);
   const resolved = threads.filter((thread) => thread.root.resolvedAt);
-  const status = input.status ?? "unresolved";
   const selected = status === "all" ? threads : status === "resolved" ? resolved : unresolved;
 
   const name = `[${shortId(document)}] ${displayTitle(document.title)}`;
-  const counts = `${plural(unresolved.length, "unresolved thread")}, ${resolved.length} resolved`;
-  const capped = comments.length >= MAX_COMMENTS ? ` Only the first ${MAX_COMMENTS} comments were read.` : "";
-  if (threads.length === 0) {
+  const counts = partial
+    ? `${total} comments, more than this tool reads: only the first ${MAX_COMMENTS}${status === "all" ? "" : ` ${status}`} comments are shown`
+    : `${plural(unresolved.length, "unresolved thread")}, ${resolved.length} resolved`;
+  if (threads.length === 0 && !partial) {
     return `${name} has no comments.`;
   }
   const offset = input.offset ?? 0;
   const limit = input.limit ?? 30;
-  const page = selected.slice(offset, offset + limit);
-  if (page.length === 0) {
+  const candidates = selected.slice(offset, offset + limit);
+  if (candidates.length === 0) {
     const why = offset > 0 && selected.length > 0 ? `No threads at offset ${offset}.` : `No ${status === "all" ? "" : `${status} `}threads.`;
     const other = status === "unresolved" && selected.length === 0 && resolved.length > 0 ? ' Use status "resolved" or "all" to see the resolved ones.' : "";
-    return `${name}: ${counts}.${capped} ${why}${other}`;
+    return `${name}: ${counts}. ${why}${other}`;
   }
-  const range = selected.length > page.length ? ` Showing ${status === "all" ? "" : `${status} `}threads ${offset + 1}-${offset + page.length} of ${selected.length}.` : "";
-  const more = offset + page.length < selected.length ? ` Use offset=${offset + page.length} for the next page.` : "";
-  return [`${name}: ${counts}.${capped}${range}${more}`, ...page.map(threadBlock)].join("\n\n");
+
+  // Stop before the output gets too large, but show at least one thread.
+  const blocks: string[] = [];
+  let cost = 0;
+  for (const thread of candidates) {
+    const block = threadBlock(thread);
+    const blockCost = textCost(block);
+    if (blocks.length > 0 && cost + blockCost > OUTPUT_UNITS) {
+      break;
+    }
+    blocks.push(block);
+    cost += blockCost;
+  }
+  const shown = blocks.length;
+  const label = status === "all" ? "" : `${status} `;
+  const range = selected.length > shown ? ` Showing ${label}threads ${offset + 1}-${offset + shown} of ${selected.length}.` : "";
+  const more = offset + shown < selected.length ? ` Use offset=${offset + shown} for the next page.` : "";
+  return [`${name}: ${counts}.${range}${more}`, ...blocks].join("\n\n");
 }
 
 export const registerListComments: ToolRegistrar = (server, context) => {
@@ -113,7 +177,7 @@ export const registerListComments: ToolRegistrar = (server, context) => {
       title: "List comments",
       description:
         "Lists the comment threads of one document: who wrote what and when, whether the thread is resolved, and for an inline comment the document text that it is attached to. " +
-        "Each thread shows its id, which write_comment needs to reply to it, resolve it or edit its first comment; each reply shows its own id.",
+        "A thread shows its id, which write_comment needs to reply to it, resolve or unresolve it, or edit or delete its first comment. A reply shows its own id, for editing or deleting it.",
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       inputSchema,
     },

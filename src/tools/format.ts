@@ -57,6 +57,26 @@ export function truncate(text: string, maxLength: number): string {
   return `${cut.trimEnd()}…`;
 }
 
+/**
+ * Upper limit for the text of one result, in cost units: 40,000 units are about 10,000 tokens,
+ * for English and for Chinese or Japanese text alike.
+ */
+export const OUTPUT_UNITS = 40_000;
+
+/** The cost of one code point: 1 for ASCII, 2 for other characters below U+2E80, 4 for CJK and later characters. */
+export function unitCost(codePoint: number): number {
+  return codePoint < 0x80 ? 1 : codePoint < 0x2e80 ? 2 : 4;
+}
+
+/** The cost of a text in the units of OUTPUT_UNITS. */
+export function textCost(text: string): number {
+  let cost = 0;
+  for (const char of text) {
+    cost += unitCost(char.codePointAt(0)!);
+  }
+  return cost;
+}
+
 export function plural(count: number, singular: string, pluralForm = `${singular}s`): string {
   return `${count} ${count === 1 ? singular : pluralForm}`;
 }
