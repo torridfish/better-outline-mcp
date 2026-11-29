@@ -246,7 +246,9 @@ async function showDiff(document: OutlineDocument, since: Since, until: string |
   if (unsaved) {
     authors.add(personName(document.updatedBy));
   }
-  if (!rangeKnown) {
+  if (!rangeKnown && inRange.length === 0 && authors.size === 0) {
+    header.push(`The revisions in between are older than the newest ${MAX_REVISIONS} and are not listed.`);
+  } else if (!rangeKnown) {
     header.push(`More than ${MAX_REVISIONS} revisions in between: the authors are from the newest ${MAX_REVISIONS} only${authors.size > 0 ? `: ${[...authors].join(", ")}` : ""}.`);
   } else if (inRange.length > 0 || unsaved) {
     const parts = [inRange.length > 0 ? `${plural(inRange.length, "revision")} in between` : "", unsaved ? `changes after the newest revision (${timestamp(document.updatedAt)})` : ""].filter(Boolean);

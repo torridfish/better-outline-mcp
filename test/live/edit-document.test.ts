@@ -87,4 +87,63 @@ describe.skipIf(!liveEnabled)("edit_document against a real Outline", () => {
     expect(result.isError).toBe(true);
     expect(result.text).toMatch(/^Edit 1: old_text was not found/);
   });
+
+  describe("regressions found against the real Outline", () => {
+    const fresh = async (title: string, body: string) => {
+      const created = await createTestDocument(title, body);
+      const info = await api<{ text: string; revision: number }>("documents.info", { id: created.id });
+      return { ...created, info };
+    };
+
+    it("replaces every occurrence when Outline writes the new text so that it still contains old_text", async () => {
+      const d = await fresh("replace_all normalized", "* buy milk\n* buy eggs\n* buy bread");
+      try {
+        const result = await liveTool("edit_document", { document: d.urlId, expected_revision: d.info.revision, edits: [{ old_text: "* ", new_text: "- TODO: ", replace_all: true }] });
+        expect(result.isError, result.text).toBe(false);
+        expect((await api<{ text: string }>("documents.info", { id: d.id })).text).toBe("* TODO: buy milk\n* TODO: buy eggs\n* TODO: buy bread");
+      } finally {
+        await d.trash();
+      }
+    });
+
+    it("keeps the space before new inline formatting", async () => {
+      const d = await fresh("spaces", "Owner: Alice\n\nReviewer: Alice\n\nHello world today.");
+      try {
+        const result = await liveTool("edit_document", {
+          document: d.urlId,
+          expected_revision: d.info.revision,
+          edits: [
+            { old_text: "Alice", new_text: "**Alice**", replace_all: true },
+            { old_text: " world", new_text: " **earth**" },
+          ],
+        });
+        expect(result.isError, result.text).toBe(false);
+        expect((await api<{ text: string }>("documents.info", { id: d.id })).text).toBe("Owner: **Alice**\n\nReviewer: **Alice**\n\nHello **earth** today.");
+      } finally {
+        await d.trash();
+      }
+    });
+
+    it("keeps an inline comment in a neighbor block when a later occurrence in a unique block is replaced", async () => {
+      const d = await fresh("neighbor comment", "Intro: same line here.\n\nCommented block delta.\n\nNotes: same line there.");
+      try {
+        const comment = await api<{ id: string }>("comments.create", { documentId: d.id, text: "keep me", anchorText: "Commented block delta" });
+        // An inline comment adds a mark to the content, which makes a new revision.
+        const revision = (await api<{ revision: number }>("documents.info", { id: d.id })).revision;
+        const result = await liveTool("edit_document", { document: d.urlId, expected_revision: revision, edits: [{ old_text: "same line", new_text: "same line (v2)", replace_all: true }] });
+        expect(result.isError, result.text).toBe(false);
+        const comments = await api<Array<{ id: string; anchorText?: string }>>("comments.list", { documentId: d.id, includeAnchorText: true });
+        expect(comments.find((c) => c.id === comment.id)?.anchorText).toBe("Commented block delta");
+      } finally {
+        await d.trash();
+      }
+    });
+
+    it("refuses an empty title", async () => {
+      const before = await current();
+      const result = await liveTool("edit_document", { document: doc.urlId, expected_revision: before.revision, title: "   " });
+      expect(result.isError).toBe(true);
+      expect((await current()).title).toBe(before.title);
+    });
+  });
 });

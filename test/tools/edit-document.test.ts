@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { occurrences, planEdits, uniqueContext } from "../../src/tools/edit-document.js";
+import { blankCodeSpans } from "../../src/tools/mentions.js";
 import { ids, workspaceRoutes } from "../fixtures.js";
 import { FakeDocument } from "../fake-document.js";
 import { callTool, jsonResponse, toolDefinition, type Route } from "../helpers.js";
@@ -11,9 +12,9 @@ function edit(fake: FakeDocument, args: Record<string, unknown>, routes: Record<
 }
 
 describe("edit_document definition", () => {
-  it("is a write tool that is not destructive and requires the document and the revision", async () => {
+  it("is a destructive write tool that requires the document and the revision", async () => {
     const tool = await toolDefinition("edit_document");
-    expect(tool.annotations).toEqual({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
+    expect(tool.annotations).toEqual({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false });
     expect(tool.inputSchema.required.sort()).toEqual(["document", "expected_revision"]);
     expect(Object.keys(tool.inputSchema.properties).sort()).toEqual(["append", "document", "dry_run", "edits", "expected_revision", "prepend", "replace_content", "title"]);
     expect(JSON.stringify(tool).length).toBeLessThan(3200);
@@ -28,7 +29,7 @@ describe("occurrences and uniqueContext", () => {
 
   it("widens a later occurrence until it is the first occurrence of its context", () => {
     const text = "milk A milk B";
-    expect(uniqueContext(text, 0, 4)).toEqual({ from: 0, to: 4 });
+    expect(uniqueContext(text, 0, 4)).toEqual({ from: 0, to: 4, crossesBlocks: false });
     const later = uniqueContext(text, 7, 11);
     expect(text.indexOf(text.slice(later.from, later.to))).toBe(later.from);
     expect(later.from).toBeLessThanOrEqual(7);
@@ -135,8 +136,8 @@ describe("edit_document with edits", () => {
     const fake = new FakeDocument(base);
     fake.failOn = (_body, index) => (index === 1 ? jsonResponse(409, { error: "conflict", message: "The document was changed" }) : undefined);
     const result = await edit(fake, { edits: [{ old_text: "Call Bob", new_text: "Email Bob" }, { old_text: "buy eggs", new_text: "buy rice" }] });
-    expect(result.isError).toBe(false);
-    expect(result.text).toMatch(/^\[cOEBRahSNV\] 2026-11-28: the edit stopped after 1 of 2 replacements: Outline refused the next replacement \(The document was changed\)\.\nThe document is now at rev 11\./);
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/^\[cOEBRahSNV\] 2026-11-28: the edit stopped after 1 of about 2 replacements\. Outline refused a replacement of edit 2 \(The document was changed\)\.\nThe document is now at rev 11\./);
     expect(result.text).toContain("+Email Bob about milk.");
     expect(result.text.endsWith("Read the document again before you continue.")).toBe(true);
   });
@@ -155,7 +156,8 @@ describe("edit_document with edits", () => {
     const fake = new FakeDocument(base);
     fake.normalize = (text) => text.replace("Email Bob", "E-mail Bob");
     const result = await edit(fake, { edits: [{ old_text: "Call Bob", new_text: "Email Bob" }, { old_text: "Email Bob about", new_text: "Email Bob today about" }] });
-    expect(result.text).toMatch(/the edit stopped after 1 of 2 replacements: edit 2 no longer matches the saved text \(old_text was not found/);
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/the edit stopped after 1 of about 2 replacements\. edit 2 no longer matches the saved text: old_text was not found\./);
     expect(fake.updates).toHaveLength(1);
   });
 
@@ -174,12 +176,79 @@ describe("edit_document with edits", () => {
   });
 });
 
+describe("edit_document with text that Outline formats differently", () => {
+  it("finds each replace_all occurrence again in the saved text, when the saved new text still contains old_text", async () => {
+    const fake = new FakeDocument("* buy milk\n* buy eggs\n* buy bread");
+    // Outline writes "- " bullets as "* ".
+    fake.normalize = (text) => text.replace(/^- /gm, "* ");
+    const result = await edit(fake, { edits: [{ old_text: "* ", new_text: "- TODO: ", replace_all: true }] });
+    expect(result.isError, result.text).toBe(false);
+    expect(fake.doc.text).toBe("* TODO: buy milk\n* TODO: buy eggs\n* TODO: buy bread");
+    expect(result.text.split("\n")[0]).toBe("Saved [cOEBRahSNV] 2026-11-28: rev 10 → 13. 3 replacements.");
+  });
+
+  it("does not give Outline a text that starts or ends with a space where the line goes on", async () => {
+    const fake = new FakeDocument("Owner: Alice\n\nReviewer: Alice");
+    await edit(fake, { edits: [{ old_text: "Alice", new_text: "**Alice**", replace_all: true }] });
+    for (const update of fake.updates) {
+      expect(update.findText, JSON.stringify(update)).not.toMatch(/^[ \t]|[ \t]$/);
+    }
+    expect(fake.doc.text).toBe("Owner: **Alice**\n\nReviewer: **Alice**");
+
+    const spaced = new FakeDocument("Hello world today.");
+    await edit(spaced, { edits: [{ old_text: " world", new_text: " **earth**" }] });
+    expect(spaced.updates[0]!.findText).toBe("o world");
+    expect(spaced.updates[0]!.text).toBe("o **earth**");
+  });
+
+  it("keeps the context of a later occurrence inside its block when the block is unique", async () => {
+    const fake = new FakeDocument("Intro: same line here.\n\nOther block.\n\nNotes: same line there.");
+    const result = await edit(fake, { edits: [{ old_text: "same line", new_text: "same line (v2)", replace_all: true }] });
+    for (const update of fake.updates) {
+      expect(update.findText, JSON.stringify(update)).not.toContain("\n\n");
+    }
+    expect(result.text).not.toContain("rewrote the block before it");
+  });
+
+  it("warns when a block repeats an earlier block, so that the patch must reach into its neighbor", async () => {
+    const fake = new FakeDocument("Intro one.\n\nsame line\n\nCommented block delta.\n\nsame line");
+    const result = await edit(fake, { edits: [{ old_text: "same line", new_text: "same line (v2)", replace_all: true }] });
+    expect(fake.doc.text).toBe("Intro one.\n\nsame line (v2)\n\nCommented block delta.\n\nsame line (v2)");
+    expect(fake.updates[1]!.findText).toBe("a.\n\nsame line");
+    expect(result.text).toContain("The block at line 7 has the same text as an earlier block, so Outline also rewrote the block before it");
+  });
+});
+
+describe("uniqueContext", () => {
+  it("returns the occurrence when it is the first one", () => {
+    expect(uniqueContext("a b a", 0, 1)).toEqual({ from: 0, to: 1, crossesBlocks: false });
+  });
+
+  it("grows to the right inside the block first", () => {
+    const text = "x A1\n\nx A2";
+    const range = uniqueContext(text, 6, 7);
+    expect(text.slice(range.from, range.to)).toBe("x A2");
+    expect(range.crossesBlocks).toBe(false);
+    expect(text.indexOf(text.slice(range.from, range.to))).toBe(range.from);
+  });
+
+  it("crosses blocks only when the block occurs earlier, and stays fast on a long document", () => {
+    const block = "repeated block of text";
+    const text = Array.from({ length: 3000 }, () => block).join("\n\n");
+    const start = text.length - block.length;
+    const started = Date.now();
+    const range = uniqueContext(text, start, text.length);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(text.indexOf(text.slice(range.from, range.to))).toBe(range.from);
+  });
+});
+
 describe("edit_document other modes", () => {
   it("appends and prepends", async () => {
     const appended = new FakeDocument(base);
     await edit(appended, { append: "## Later\n\nmore" });
     expect(appended.updates[0]).toEqual({ id: ids.day, lastRevision: 10, editMode: "append", text: "\n\n## Later\n\nmore" });
-    expect(appended.doc.text).toBe(`${base}\n\n## Later\n\nmore`);
+    expect(appended.doc.text).toBe(`${base.trimEnd()}\n\n## Later\n\nmore`);
 
     const prepended = new FakeDocument(base);
     await edit(prepended, { prepend: "Intro." });
@@ -214,12 +283,43 @@ describe("edit_document other modes", () => {
     [{}, "Nothing to change. Give edits, append, prepend, replace_content or title."],
     [{ edits: [] }, "Nothing to change. Give edits, append, prepend, replace_content or title."],
     [{ title: "  ", append: "x" }, "title must not be empty."],
+    [{ title: "  " }, "title must not be empty."],
+    [{ append: "  \n" }, "append must not be empty."],
+    [{ prepend: "" }, "prepend must not be empty."],
   ])("rejects %j before any API call", async (args, message) => {
     const fake = new FakeDocument(base);
     const result = await edit(fake, args);
     expect(result.isError).toBe(true);
     expect(result.text).toBe(message);
     expect(result.calls).toHaveLength(0);
+  });
+
+  it("refuses an archived document", async () => {
+    const fake = new FakeDocument(base, { archivedAt: "2026-11-20T00:00:00Z" });
+    const result = await edit(fake, { append: "x" });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/is archived\. Restore it before you edit it\./);
+  });
+
+  it("does not save a title that does not change", async () => {
+    const fake = new FakeDocument(base);
+    const result = await edit(fake, { title: "2026-11-28" });
+    expect(result.text).toBe("[cOEBRahSNV] 2026-11-28 already has this title. Nothing was saved.");
+    expect(fake.updates).toHaveLength(0);
+  });
+
+  it("names a saved title in a partial report", async () => {
+    const fake = new FakeDocument(base);
+    fake.failOn = (_body, index) => (index === 1 ? jsonResponse(500, { error: "x", message: "boom" }) : undefined);
+    const result = await edit(fake, { title: "New", edits: [{ old_text: "Call Bob", new_text: "Email Bob" }, { old_text: "buy eggs", new_text: "buy rice" }] });
+    expect(result.text).toContain('The document is now at rev 11. Title: "2026-11-28" → "New".');
+  });
+
+  it("does not warn about format changes for mention ids and trailing newlines", async () => {
+    const fake = new FakeDocument(base);
+    fake.normalize = (text) => text.replace("mention://user/", "mention://11111111-2222-4333-8444-555555555555/user/");
+    const result = await edit(fake, { append: "\nOwner: @[Alice Chen]\n" }, { "/api/users.list": () => [{ id: "u-alice", name: "Alice Chen" }] });
+    expect(result.text).not.toContain("small format changes");
   });
 
   it("refuses a document in the trash", async () => {
@@ -240,6 +340,17 @@ describe("edit_document other modes", () => {
   );
 });
 
+describe("blankCodeSpans", () => {
+  it.each([
+    ["a `b` c", "a     c"],
+    ["Use ``@[X]`` syntax", "Use          syntax"],
+    ["``a`b``", "       "],
+    ["unclosed `x", "unclosed `x"],
+  ])("blanks code spans in %j", (line, expected) => {
+    expect(blankCodeSpans(line)).toBe(expected);
+  });
+});
+
 describe("edit_document mentions", () => {
   const users: Route = (body: { query: string }) =>
     [
@@ -255,13 +366,38 @@ describe("edit_document mentions", () => {
     expect(fake.updates[0]!.text).toBe("\n\nAsk @[Alice Chen](mention://user/u-alice) and @[Al](mention://user/u-al).\n\n`@[Al]`\n\n```\n@[Al]\n```");
   });
 
+  it("leaves double-backtick code, escaped, empty and word-attached brackets alone", async () => {
+    const fake = new FakeDocument(base);
+    await edit(fake, { append: "Use ``@[Not A User]`` syntax, \\@[Not], foo@[bar][1] and @[   ]." }, { "/api/users.list": () => [] });
+    expect(fake.updates[0]!.text).toBe("\n\nUse ``@[Not A User]`` syntax, \\@[Not], foo@[bar][1] and @[   ].");
+  });
+
+  it("does not resolve a mention in new text inside an existing code block", async () => {
+    const fake = new FakeDocument("```ts\nconst x = 1;\n```\n\nText.");
+    const result = await edit(fake, { edits: [{ old_text: "const x = 1;", new_text: "const x = '@[Not A User]';" }] }, { "/api/users.list": () => [] });
+    expect(result.isError, result.text).toBe(false);
+    expect(fake.doc.text).toContain("const x = '@[Not A User]';");
+  });
+
+  it("looks up a name once for several edits, and ignores repeated spaces and case", async () => {
+    const fake = new FakeDocument(base);
+    const result = await edit(
+      fake,
+      { edits: [{ old_text: "Call Bob", new_text: "Call @[alice  chen]" }, { old_text: "buy eggs", new_text: "buy eggs for @[Alice Chen]" }] },
+      { "/api/users.list": users },
+    );
+    expect(result.isError, result.text).toBe(false);
+    expect(result.calls.filter((call) => call.url.endsWith("/api/users.list"))).toHaveLength(1);
+    expect(result.calls.find((call) => call.url.endsWith("/api/users.list"))!.body).toMatchObject({ limit: 100 });
+  });
+
   it("explains an ambiguous and an unknown name before any write", async () => {
     const fake = new FakeDocument(base);
     const ambiguous = await edit(fake, { append: "@[Bob]" }, { "/api/users.list": users });
     expect(ambiguous.isError).toBe(true);
     expect(ambiguous.text).toBe("@[Bob] matches 2 users. Write the mention with the user id: @[Bob](mention://user/<id>). Ids: u-bob1, u-bob2.");
     const unknown = await edit(fake, { edits: [{ old_text: "Call Bob", new_text: "Call @[Ali]" }] }, { "/api/users.list": users });
-    expect(unknown.text).toBe("@[Ali] matches no user. Similar names: Alice Chen. Use list_users to find the exact name.");
+    expect(unknown.text).toBe('@[Ali] matches no user. Similar names: Alice Chen. Use list_users to find the exact name, or write \\@[ for a literal "@[".');
     expect(fake.updates).toHaveLength(0);
   });
 });

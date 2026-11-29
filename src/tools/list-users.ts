@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { displayTitle, isoDate, plural } from "./format.js";
+import { isoDate, plural } from "./format.js";
 import { guarded, ok } from "./result.js";
 import type { ToolContext, ToolRegistrar } from "./types.js";
 

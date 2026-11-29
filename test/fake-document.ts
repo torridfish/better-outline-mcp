@@ -43,7 +43,7 @@ export class FakeDocument {
             }
             // Like Outline: text that does not start (append) or end (prepend) with a newline joins the paragraph next to it.
             case "append":
-              text = /^\s*\n/.test(body.text) ? `${text}\n\n${body.text.replace(/^\s+/, "")}` : `${text}${body.text}`;
+              text = /^\s*\n/.test(body.text) ? `${text.replace(/\s+$/, "")}\n\n${body.text.trim()}` : `${text}${body.text}`;
               break;
             case "prepend":
               text = /\n\s*$/.test(body.text) ? `${body.text.replace(/\s+$/, "")}\n\n${text}` : `${body.text}${text}`;

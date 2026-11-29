@@ -1,12 +1,13 @@
+import type { CallToolResult } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { diffLines, blockDiff, unifiedDiff } from "../outline/diff.js";
+import { blockDiff, diffLines, unifiedDiff } from "../outline/diff.js";
 import { OutlineApiError } from "../outline/client.js";
-import { splitLines } from "../outline/markdown.js";
+import { codeLines, splitLines } from "../outline/markdown.js";
 import type { OutlineDocument } from "../outline/types.js";
 import { shortId } from "../outline/workspace.js";
-import { displayTitle, OUTPUT_UNITS, plural, textCost, truncate } from "./format.js";
-import { resolveMentions } from "./mentions.js";
-import { guarded, ok, ToolInputError } from "./result.js";
+import { displayTitle, OUTPUT_UNITS, plural, textCost } from "./format.js";
+import { resolveMentions, type MentionCache } from "./mentions.js";
+import { guarded, ToolInputError } from "./result.js";
 import type { ToolContext, ToolRegistrar } from "./types.js";
 
 export const MAX_EDITS = 20;
@@ -62,33 +63,105 @@ function lineOf(text: string, position: number): number {
   return line;
 }
 
+const isSpace = (char: string | undefined) => char === " " || char === "\t";
+
 /**
- * The shortest text around `[start, end)` whose first occurrence in `text` begins where the context begins.
- * Outline replaces the first occurrence of the text that it is given, so a replacement that is not
- * the first occurrence needs context that makes it the first.
+ * The text around `[start, end)` that Outline's patch mode should be given, as a range of `text`.
+ *
+ * Outline replaces the first occurrence of the text that it is given, and edits only the top-level blocks
+ * that the text touches; a text over two or more blocks makes Outline parse those blocks again, which drops
+ * their inline comments. So the range:
+ * - starts where its first occurrence starts (it is the first occurrence of itself);
+ * - grows inside the block of the occurrence (between blank lines) first, and crosses a block only when the
+ *   whole block occurs earlier in the document;
+ * - does not start or end with a space or tab where the line goes on, because Outline trims the spaces at the
+ *   edges of a replacement and would delete them.
  */
-export function uniqueContext(text: string, start: number, end: number): { from: number; to: number } {
+export function uniqueContext(text: string, start: number, end: number): { from: number; to: number; crossesBlocks: boolean } {
+  const isFirst = (from: number, to: number) => text.indexOf(text.slice(from, to)) === from;
   let from = start;
   let to = end;
-  while (text.indexOf(text.slice(from, to)) !== from) {
-    if (from > 0) {
-      from--;
+  const blockStart = Math.max(0, text.lastIndexOf("\n\n", start - 1) + 2);
+  const blockEndAt = text.indexOf("\n\n", end);
+  const blockEnd = blockEndAt < 0 ? text.length : blockEndAt;
+
+  if (!isFirst(from, to)) {
+    let found = false;
+    // 1. Grow to the right inside the block.
+    for (let t = to + 1; t <= blockEnd && !found; t++) {
+      if (isFirst(from, t)) {
+        to = t;
+        found = true;
+      }
     }
-    if (to < text.length) {
-      to++;
+    // 2. Grow to the left inside the block.
+    for (let f = from - 1; f >= blockStart && !found; f--) {
+      if (isFirst(f, to)) {
+        from = f;
+        found = true;
+      }
+    }
+    // 3. The whole block.
+    if (!found && isFirst(blockStart, blockEnd)) {
+      from = blockStart;
+      to = blockEnd;
+      found = true;
+    }
+    // 4. The same block text occurs earlier: the range must reach into a neighbor block. Grow to the left as
+    //    little as needed, with doubling steps first and then one character at a time, so that it stays fast.
+    if (!found) {
+      let step = 1;
+      while (blockStart - step > 0 && !isFirst(blockStart - step, blockEnd)) {
+        step *= 2;
+      }
+      let low = Math.max(0, blockStart - step);
+      if (isFirst(low, blockEnd)) {
+        // Narrow down between the last failing and the first working start.
+        let high = blockStart - Math.floor(step / 2);
+        while (high - low > 1) {
+          const middle = Math.floor((low + high) / 2);
+          if (isFirst(middle, blockEnd)) {
+            low = middle;
+          } else {
+            high = middle;
+          }
+        }
+        from = low;
+        to = blockEnd;
+      } else {
+        from = 0;
+        to = text.length;
+      }
     }
   }
-  return { from, to };
+
+  // Widening keeps the range the first occurrence of itself: an earlier occurrence of the longer text would
+  // contain an earlier occurrence of the shorter one.
+  while (isSpace(text[from]) && from > 0 && text[from - 1] !== "\n") {
+    from--;
+  }
+  while (isSpace(text[to - 1]) && to < text.length && text[to] !== "\n") {
+    to++;
+  }
+  return { from, to, crossesBlocks: text.slice(from, to).includes("\n\n") && !text.slice(start, end).includes("\n\n") };
 }
 
 /** One call of Outline's patch mode: replace the first occurrence of findText with text. */
 interface Patch {
   findText: string;
   text: string;
+  /** The text reaches into a neighbor block, which Outline then parses again. */
+  crossesBlocks?: boolean;
+}
+
+function patchAt(text: string, start: number, oldText: string, newText: string): Patch {
+  const end = start + oldText.length;
+  const { from, to, crossesBlocks } = uniqueContext(text, start, end);
+  return { findText: text.slice(from, to), text: text.slice(from, start) + newText + text.slice(end, to), ...(crossesBlocks ? { crossesBlocks } : {}) };
 }
 
 /**
- * Applies the edits to a local copy of the text and turns each replacement into one patch.
+ * Applies the edits to a local copy of the text, and turns each replacement into one patch.
  * Nothing is saved. This finds every missing or ambiguous old_text before the first write.
  */
 export function planEdits(original: string, edits: Edit[]): { result: string; patches: Patch[] } {
@@ -115,14 +188,11 @@ export function planEdits(original: string, edits: Edit[]): { result: string; pa
     if (edit.old_text === edit.new_text) {
       throw new ToolInputError(`${label}: new_text is the same as old_text. Remove this edit.`);
     }
-    // Replace from the first occurrence to the last. Positions after a replacement move by the change in length.
     let shift = 0;
     for (const position of found) {
       const start = position + shift;
-      const end = start + edit.old_text.length;
-      const { from, to } = uniqueContext(text, start, end);
-      patches.push({ findText: text.slice(from, to), text: text.slice(from, start) + edit.new_text + text.slice(end, to) });
-      text = text.slice(0, start) + edit.new_text + text.slice(end);
+      patches.push(patchAt(text, start, edit.old_text, edit.new_text));
+      text = text.slice(0, start) + edit.new_text + text.slice(start + edit.old_text.length);
       shift += edit.new_text.length - edit.old_text.length;
     }
   });
@@ -149,7 +219,22 @@ function summaryDiff(before: string, after: string): string {
   return kept.join("\n");
 }
 
-function checkInput(input: Input): "edits" | "append" | "prepend" | "replace_content" | "title" {
+/** Text for comparing the saved result with the plan: Outline adds an id to each mention link and trims the end. */
+function comparable(text: string): string {
+  return text.replace(/mention:\/\/[0-9a-f-]{36}\/(\w+)\//g, "mention://$1/").trimEnd();
+}
+
+type Mode = "edits" | "append" | "prepend" | "replace_content" | "title";
+
+function checkInput(input: Input): Mode {
+  if (input.title !== undefined && input.title.trim() === "") {
+    throw new ToolInputError("title must not be empty.");
+  }
+  for (const name of ["append", "prepend"] as const) {
+    if (input[name] !== undefined && input[name]!.trim() === "") {
+      throw new ToolInputError(`${name} must not be empty.`);
+    }
+  }
   const modes = (["edits", "append", "prepend", "replace_content"] as const).filter((name) => (name === "edits" ? (input.edits?.length ?? 0) > 0 : input[name] !== undefined));
   if (modes.length > 1) {
     throw new ToolInputError(`Give only one of edits, append, prepend and replace_content. This call gives: ${modes.join(", ")}.`);
@@ -160,13 +245,18 @@ function checkInput(input: Input): "edits" | "append" | "prepend" | "replace_con
     }
     return "title";
   }
-  if (input.title !== undefined && input.title.trim() === "") {
-    throw new ToolInputError("title must not be empty.");
-  }
   return modes[0]!;
 }
 
-async function edit(input: Input, context: ToolContext): Promise<string> {
+/** Whether a position of the text is inside a fenced code block. */
+function inCodeAt(text: string, position: number): boolean {
+  const lines = splitLines(text);
+  return codeLines(lines)[lineOf(text, position) - 1] === true;
+}
+
+class Stopped extends Error {}
+
+async function edit(input: Input, context: ToolContext): Promise<{ text: string; isError?: boolean }> {
   const mode = checkInput(input);
   const { client, workspace } = context;
   const document = await workspace.resolveDocument(input.document);
@@ -179,23 +269,37 @@ async function edit(input: Input, context: ToolContext): Promise<string> {
   if (document.deletedAt) {
     throw new ToolInputError(`${name} is in the trash. Restore it before you edit it.`);
   }
+  if (document.archivedAt) {
+    throw new ToolInputError(`${name} is archived. Restore it before you edit it.`);
+  }
+  if (mode === "title" && input.title === document.title) {
+    return { text: `${name} already has this title. Nothing was saved.` };
+  }
   const before = document.text ?? "";
 
-  // Mentions written as @[Name] become mention links. Done before the plan, so that the diff shows the result.
-  const edits = await Promise.all((input.edits ?? []).map(async (item) => ({ ...item, new_text: await resolveMentions(item.new_text, context) })));
-  const content = mode === "append" || mode === "prepend" || mode === "replace_content" ? await resolveMentions(input[mode]!, context) : undefined;
+  // Mentions written as @[Name] become mention links, except in new text that goes into a code block.
+  const cache: MentionCache = new Map();
+  const edits: Edit[] = [];
+  for (const item of input.edits ?? []) {
+    const position = before.indexOf(item.old_text);
+    edits.push({ ...item, new_text: await resolveMentions(item.new_text, context, cache, position >= 0 && inCodeAt(before, position)) });
+  }
+  const content = mode === "append" || mode === "prepend" || mode === "replace_content" ? await resolveMentions(input[mode]!, context, cache) : undefined;
 
   let expected: string;
-  let patches: Patch[] = [];
+  let planned = 0;
   switch (mode) {
-    case "edits":
-      ({ result: expected, patches } = planEdits(before, edits));
+    case "edits": {
+      const plan = planEdits(before, edits);
+      expected = plan.result;
+      planned = plan.patches.length;
       break;
+    }
     case "append":
-      expected = before === "" ? content! : `${before.replace(/\n*$/, "")}\n\n${content}`;
+      expected = before.trim() === "" ? content!.trim() : `${before.replace(/\s+$/, "")}\n\n${content!.replace(/^\s*\n/, "").trimEnd()}`;
       break;
     case "prepend":
-      expected = before === "" ? content! : `${content!.replace(/\n*$/, "")}\n\n${before}`;
+      expected = before.trim() === "" ? content!.trim() : `${content!.replace(/\s+$/, "")}\n\n${before}`;
       break;
     case "replace_content":
       expected = content!;
@@ -207,76 +311,104 @@ async function edit(input: Input, context: ToolContext): Promise<string> {
   const titleChange = input.title !== undefined && input.title !== document.title ? `Title: "${displayTitle(document.title)}" → "${displayTitle(input.title)}".` : "";
 
   if (input.dry_run) {
-    return [`Dry run for ${name} at rev ${document.revision}: nothing was saved.`, titleChange, "Expected diff (Outline can format the saved markdown a little differently):", summaryDiff(before, expected)].filter(Boolean).join("\n");
+    return { text: [`Dry run for ${name} at rev ${document.revision}: nothing was saved.`, titleChange, "Expected diff (Outline can format the saved markdown a little differently):", summaryDiff(before, expected)].filter(Boolean).join("\n") };
   }
 
   // Each call names the revision that it expects, so a change by someone else in between stops the edit.
   let revision = document.revision;
   let current: OutlineDocument = document;
+  let titleSaved = false;
   const update = async (body: Record<string, unknown>) => {
-    current = (await client.post<OutlineDocument>("documents.update", { id: document.id, lastRevision: revision, ...body })).data;
+    const withTitle = !titleSaved && input.title !== undefined ? { title: input.title } : {};
+    current = (await client.post<OutlineDocument>("documents.update", { id: document.id, lastRevision: revision, ...body, ...withTitle })).data;
     revision = current.revision;
+    titleSaved = true;
   };
   let applied = 0;
-  let planned = patches.length;
-  const stopped = (cause: string) =>
-    [
-      `${name}: the edit stopped after ${applied} of ${plural(planned, "replacement")}: ${cause}`,
-      `The document is now at rev ${revision}. The saved part of the change:`,
-      summaryDiff(before, current.text ?? ""),
-      "Read the document again before you continue.",
-    ].join("\n");
+  let editIndex = 0;
+  /** Lines of replacements whose patch reached into a neighbor block. */
+  const crossed: number[] = [];
+
   try {
     if (mode === "edits") {
-      // Each edit is planned again on the text that Outline saved, because Outline can format the saved markdown
-      // a little differently from the plain replacement.
       for (const [index, item] of edits.entries()) {
-        let step: Patch[];
-        try {
-          step = planEdits(current.text ?? "", [item]).patches;
-        } catch (error) {
-          if (applied === 0) {
-            throw error;
-          }
-          return stopped(`edit ${index + 1} no longer matches the saved text (${error instanceof Error ? error.message.replace(/^Edit 1: /, "") : String(error)})`);
+        editIndex = index;
+        // Each replacement is found again in the text that Outline saved last: Outline can format the saved
+        // markdown a little differently from the plain replacement, so positions from the plan can be wrong.
+        let text = current.text ?? "";
+        const found = occurrences(text, item.old_text);
+        if (found.length === 0 || (found.length > 1 && !item.replace_all)) {
+          throw new Stopped(`edit ${index + 1} no longer matches the saved text: old_text ${found.length === 0 ? "was not found" : `occurs ${found.length} times`}.`);
         }
-        for (const patch of step) {
-          await update({ editMode: "patch", findText: patch.findText, text: patch.text, ...(applied === 0 && input.title !== undefined ? { title: input.title } : {}) });
+        let cursor = 0;
+        for (let count = 0; count < MAX_REPLACEMENTS; count++) {
+          const position = text.indexOf(item.old_text, cursor);
+          if (position < 0 || (!item.replace_all && count > 0)) {
+            break;
+          }
+          const { crossesBlocks, ...patch } = patchAt(text, position, item.old_text, item.new_text);
+          await update({ editMode: "patch", ...patch });
+          if (crossesBlocks) {
+            crossed.push(lineOf(text, position));
+          }
           applied++;
+          const saved = current.text ?? "";
+          // Continue after the replaced text. The change in length moves the end of the occurrence.
+          cursor = Math.max(position + 1, position + item.old_text.length + (saved.length - text.length));
+          text = saved;
         }
       }
-      planned = applied;
     } else if (mode === "title") {
-      await update({ title: input.title });
+      await update({});
     } else {
       // Outline joins appended text to a last paragraph unless the text starts with a newline, and prepended text
-      // to a first paragraph unless it ends with one. The parameters promise a new block, so add the newlines.
+      // to a first paragraph unless it ends with one. The parameters promise new blocks, so add the newlines.
       const text = mode === "append" ? `\n\n${content!.replace(/^\n+/, "")}` : mode === "prepend" ? `${content!.replace(/\n+$/, "")}\n\n` : content;
-      await update({ editMode: mode === "replace_content" ? "replace" : mode, text, ...(input.title !== undefined ? { title: input.title } : {}) });
+      await update({ editMode: mode === "replace_content" ? "replace" : mode, text });
       applied = 1;
     }
   } catch (error) {
     if (applied === 0) {
+      if (error instanceof Stopped) {
+        throw new ToolInputError(`${name}: ${error.message} Nothing was saved. Read it again and repeat the edit.`);
+      }
       if (error instanceof OutlineApiError && error.status === 409) {
         throw new ToolInputError(`${name} changed while the edit was saved. Nothing was saved. Read it again and repeat the edit.`);
       }
       throw error;
     }
-    return stopped(`Outline refused the next replacement (${error instanceof OutlineApiError ? error.message : error instanceof Error ? error.message : String(error)}).`);
+    const cause =
+      error instanceof Stopped
+        ? error.message
+        : `Outline refused a replacement of edit ${editIndex + 1} (${error instanceof OutlineApiError ? error.message : error instanceof Error ? error.message : String(error)}).`;
+    return {
+      isError: true,
+      text: [
+        `${name}: the edit stopped after ${applied} of about ${plural(planned, "replacement")}. ${cause}`,
+        `The document is now at rev ${revision}.${titleSaved && titleChange ? ` ${titleChange}` : ""} The saved part of the change:`,
+        summaryDiff(before, current.text ?? ""),
+        "Read the document again before you continue.",
+      ].join("\n"),
+    };
   }
 
   const after = current.text ?? "";
-  const lines = [`Saved ${name}: rev ${document.revision} → ${revision}.${mode === "edits" ? ` ${plural(patches.length, "replacement")}.` : ""}`];
+  const lines = [`Saved ${name}: rev ${document.revision} → ${revision}.${mode === "edits" ? ` ${plural(applied, "replacement")}.` : ""}`];
   if (titleChange) {
     lines.push(titleChange);
   }
+  if (crossed.length > 0) {
+    lines.push(
+      `The block at line ${crossed.join(", ")} has the same text as an earlier block, so Outline also rewrote the block before it: inline comments in that block can be lost.`,
+    );
+  }
   if (mode !== "title") {
-    if (after !== expected) {
+    if (comparable(after) !== comparable(expected)) {
       lines.push("Outline saved the markdown with small format changes. The text now differs from the plain result of the edits: read it again before an exact edit of the changed part.");
     }
     lines.push(summaryDiff(before, after));
   }
-  return lines.join("\n");
+  return { text: lines.join("\n") };
 }
 
 export const registerEditDocument: ToolRegistrar = (server, context) => {
@@ -287,9 +419,12 @@ export const registerEditDocument: ToolRegistrar = (server, context) => {
       description:
         "Changes the content or title of an existing document. Prefer edits (exact text replacements): they keep the formatting and comments of the rest of the document. " +
         "Needs expected_revision from read_document, so that a change by someone else is not overwritten. Write @[Display Name] to mention a user. Returns the diff of the saved change.",
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
       inputSchema,
     },
-    guarded(async (input: Input) => ok(await edit(input, context))),
+    guarded(async (input: Input): Promise<CallToolResult> => {
+      const result = await edit(input, context);
+      return { content: [{ type: "text", text: result.text }], ...(result.isError ? { isError: true } : {}) };
+    }),
   );
 };
