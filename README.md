@@ -34,6 +34,8 @@ Output is compact plain text. Documents and collections are shown with a short i
 
 No tool deletes a document permanently.
 
+For the differences from the MCP server that is built into Outline (the tool mapping, the design rules, the Outline behaviors that the tools handle, and the tests), see [docs/interface-changes.md](docs/interface-changes.md).
+
 ## Configuration
 
 | Variable | Required | Default | Meaning |
