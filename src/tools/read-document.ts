@@ -25,7 +25,7 @@ const inputSchema = z.object({
   section: z
     .string()
     .optional()
-    .describe('Read only the section under this heading, with its subsections. Give the heading text. For a heading text that occurs more than once, give the path: "Methods > Results".'),
+    .describe('Read only the section under this heading, with its subsections. Give the heading text as the outline shows it; a shortened one that ends with "…" also works. For a heading text that occurs more than once, give the path: "Methods > Results".'),
   offset: z.coerce.number().int().min(1).optional().describe("Read from this line number (the first line is 1). Cannot be combined with section."),
   limit: z.coerce.number().int().min(1).optional().describe("Maximum number of lines to read. Default: to the end of the document or section, up to the output limit."),
   include_images: z.boolean().optional().describe("Also return the images in the lines that are read, so that you can see them (at most 5). Default false."),

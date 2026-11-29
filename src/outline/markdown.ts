@@ -98,9 +98,31 @@ export function normalizeHeading(text: string): string {
     .toLowerCase();
 }
 
-/** A heading text for display: "(empty heading)" for an empty one. */
+/**
+ * A heading text for display: a link or an image shows only its label, so that the text can be given to findSection.
+ * "(empty heading)" for an empty one.
+ */
 export function headingLabel(text: string): string {
-  return text.trim() === "" ? "(empty heading)" : text;
+  const label = text.replace(/!?\[((?:\\.|[^\]\\])*)\]\([^)]*\)/g, "$1");
+  return label.trim() === "" ? "(empty heading)" : label;
+}
+
+/** One part of a section name. A part that ends with "…" (copied from a shortened heading) matches as a prefix. */
+interface NamePart {
+  text: string;
+  prefix: boolean;
+  /** The whole part, with the "…", for a heading that really ends with it. */
+  whole: string;
+}
+
+function namePart(raw: string): NamePart {
+  const shortened = /(…|\.\.\.)\s*$/.test(raw);
+  return { text: normalizeHeading(shortened ? raw.replace(/(…|\.\.\.)\s*$/, "") : raw), prefix: shortened, whole: normalizeHeading(raw) };
+}
+
+function partMatches(heading: string, part: NamePart): boolean {
+  const text = normalizeHeading(heading);
+  return text === part.whole || (part.prefix && text.startsWith(part.text));
 }
 
 export type SectionMatch = { kind: "found"; heading: Heading } | { kind: "none" } | { kind: "ambiguous"; candidates: Heading[] };
@@ -109,14 +131,18 @@ export type SectionMatch = { kind: "found"; heading: Heading } | { kind: "none" 
  * Finds the section that a model named.
  * The name is a heading text, or a path of heading texts joined with " > " ("Methods > Search space")
  * to choose between headings that have the same text. Comparison ignores case, link targets,
- * emphasis marks and extra spaces. A name never matches a heading that only contains it.
+ * emphasis marks and extra spaces. A name never matches a heading that only contains it, but a name
+ * (or a path part) that ends with "…" matches the headings that start with it.
  *
  * For a path, the headings whose nearest ancestors are exactly the given ones match first.
  * A heading whose own text is the whole name ("A > B") also matches at this step.
  * Only when nothing matches, the given ancestors may skip levels.
  */
 export function findSection(headings: Heading[], name: string): SectionMatch {
-  const parts = name.split(" > ").map(normalizeHeading).filter(Boolean);
+  const parts = name
+    .split(" > ")
+    .map(namePart)
+    .filter((part) => part.text !== "");
   const wanted = parts.at(-1);
   if (wanted === undefined) {
     return { kind: "none" };
@@ -128,22 +154,22 @@ export function findSection(headings: Heading[], name: string): SectionMatch {
     }
     return unique.length > 1 ? { kind: "ambiguous", candidates: unique.sort((a, b) => a.line - b.line) } : undefined;
   };
-  const named = headings.filter((heading) => normalizeHeading(heading.text) === wanted);
+  // A heading that is exactly the name wins over the headings that only start with it.
+  const exact = headings.filter((heading) => normalizeHeading(heading.text) === wanted.whole);
+  const named = exact.length > 0 ? exact : headings.filter((heading) => partMatches(heading.text, wanted));
   if (parts.length === 1) {
     return pick(named) ?? { kind: "none" };
   }
 
   const wantedAncestors = parts.slice(0, -1);
-  const ancestorsOf = (heading: Heading) => heading.ancestors.map(normalizeHeading);
   const endsWith = (heading: Heading) => {
-    const ancestors = ancestorsOf(heading);
-    const tail = ancestors.slice(ancestors.length - wantedAncestors.length);
-    return tail.length === wantedAncestors.length && tail.every((ancestor, index) => ancestor === wantedAncestors[index]);
+    const tail = heading.ancestors.slice(heading.ancestors.length - wantedAncestors.length);
+    return tail.length === wantedAncestors.length && tail.every((ancestor, index) => partMatches(ancestor, wantedAncestors[index]!));
   };
   const inOrder = (heading: Heading) => {
     let position = 0;
-    for (const ancestor of ancestorsOf(heading)) {
-      if (ancestor === wantedAncestors[position]) {
+    for (const ancestor of heading.ancestors) {
+      if (position < wantedAncestors.length && partMatches(ancestor, wantedAncestors[position]!)) {
         position += 1;
       }
     }

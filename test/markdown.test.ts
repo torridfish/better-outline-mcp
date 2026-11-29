@@ -190,3 +190,45 @@ describe("findSection", () => {
     expect(line(" > ")).toBe("none");
   });
 });
+
+describe("headings with links and shortened names", () => {
+  const lines = splitLines(
+    [
+      "## Notes", // 1
+      "### [Does latent CoT actually reason? A taxonomy](/doc/1931ee72-abcd)", // 2
+      "x", // 3
+      "### Does latent CoT help planning", // 4
+      "y", // 5
+      "## Wait...", // 6
+      "z", // 7
+      "## Waiting list", // 8
+    ].join("\n"),
+  );
+  const headings = parseHeadings(lines);
+  const line = (name: string) => {
+    const match = findSection(headings, name);
+    return match.kind === "found" ? match.heading.line : match.kind === "ambiguous" ? match.candidates.map((c) => c.line) : match.kind;
+  };
+
+  it("shows only the label of a link or an image", () => {
+    expect(headingLabel("[Does latent CoT actually reason?](/doc/1931ee72-abcd)")).toBe("Does latent CoT actually reason?");
+    expect(headingLabel("See ![chart](/api/attachments.redirect?id=1) and [a \\] b](x)")).toBe("See chart and a \\] b");
+    expect(headingLabel("[](/doc/x)")).toBe("(empty heading)");
+  });
+
+  it("matches a name that ends with … as a prefix, also in a path", () => {
+    expect(line("Does latent CoT actually…")).toBe(2);
+    expect(line("Does latent CoT…")).toEqual([2, 4]);
+    expect(line("Notes > Does latent CoT a…")).toBe(2);
+    expect(line("No… > Does latent CoT help planning")).toBe(4);
+  });
+
+  it("prefers a heading that is exactly the name, also when it ends with ...", () => {
+    expect(line("Wait...")).toBe(6);
+    expect(line("Wai…")).toEqual([6, 8]);
+  });
+
+  it("does not match a shortened name without the … mark", () => {
+    expect(line("Does latent CoT actually")).toBe("none");
+  });
+});

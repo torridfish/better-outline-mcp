@@ -256,8 +256,8 @@ export const registerBrowseCollections: ToolRegistrar = (server, context) => {
     {
       title: "Browse collections",
       description:
-        "Shows how the workspace is organized. Without parameters: the list of collections, with a mark on those where the user cannot create documents. " +
-        "With collection or document: the tree of published documents below it, as an indented list of ids in [brackets] and titles; (empty) marks a document without text. With depth alone: the top levels of every collection. " +
+        "Shows how the workspace is organized. Without parameters: the list of collections, with a mark on those where the user cannot create documents, and \"about:\" with the description of a collection that has one. " +
+        "With collection or document: the tree of published documents below it, as an indented list of ids in [brackets] and titles; (empty) marks a document that has no text at all (its children can have text). With depth alone: the top levels of every collection. " +
         "Use it to find where a document is or where a new one belongs. To find documents by content, date or status, use search_documents.",
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       inputSchema,
