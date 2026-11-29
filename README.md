@@ -5,6 +5,7 @@ A Model Context Protocol (MCP) server for [Outline](https://www.getoutline.com),
 ## How it works
 
 ```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 400}}}%%
 flowchart TB
     client["#nbsp;MCP client#nbsp;"] --> proxy["#nbsp;Reverse proxy#nbsp;"]
     proxy -- "/mcp and its OAuth metadata" --> server["#nbsp;better-outline-mcp#nbsp;"]
