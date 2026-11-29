@@ -38,16 +38,39 @@ describe("list_users", () => {
 
   it("passes the filters", async () => {
     const result = await list({ query: "  test ", role: "viewer", include_suspended: true, limit: 5, offset: 10 });
-    expect(result.calls[0]!.body).toEqual({ limit: 5, offset: 10, sort: "name", direction: "ASC", query: "test", role: "viewer", filter: "all" });
+    expect(result.calls[0]!.body).toEqual({
+      limit: 5,
+      offset: 10,
+      sort: "name",
+      direction: "ASC",
+      query: "test",
+      filters: [
+        { field: "role", operator: "eq", value: "viewer" },
+        { operator: "OR", filters: [{ field: "suspendedAt", operator: "isNull" }, { field: "suspendedAt", operator: "isNotNull" }] },
+      ],
+    });
+  });
+
+  it("sends no filters, query or suspended filter when they are blank or false", async () => {
+    const result = await list({ query: "   ", include_suspended: false });
+    expect(result.calls[0]!.body).toEqual({ limit: 25, offset: 0, sort: "name", direction: "ASC" });
+  });
+
+  it("names an unnamed user", async () => {
+    const result = await list({}, { "/api/users.list": () => [{ id: "u", name: "  ", role: "member", lastActiveAt: null }] });
+    expect(result.text.split("\n")[1]).toBe("u | (unnamed) | member | - | never");
   });
 
   it("points to the next page", async () => {
-    expect((await list({ limit: 1 })).text.split("\n")[0]).toBe("2 users. Use offset=1 for the next page. Columns: id | name | role | email | last active date.");
+    expect((await list({ limit: 1 })).text.split("\n")[0]).toBe("2 users. Showing 1-1. Use offset=1 for the next page. Columns: id | name | role | email | last active date.");
+    expect((await list({ offset: 1 })).text.split("\n")[0]).toBe("2 users. Showing 2-2. Columns: id | name | role | email | last active date.");
   });
 
   it("says so when no user matches, and explains an offset past the end", async () => {
     expect((await list({}, { "/api/users.list": () => [] })).text).toBe("No users match.");
-    expect((await list({ offset: 5 }, { "/api/users.list": () => [] })).text).toBe("No users at offset 5.");
+    expect((await list({ offset: 5 })).text).toBe("No users at offset 5: only 2 users match. Use a smaller offset.");
+    expect((await list({ offset: 5 }, { "/api/users.list": () => jsonResponse(200, { data: [], pagination: { total: 0 } }) })).text).toBe("No users match.");
+    expect((await list({ offset: 5 }, { "/api/users.list": () => [] })).text).toBe("No users at offset 5. Use a smaller offset.");
   });
 
   it.each([{ role: "owner" }, { limit: 0 }, { limit: 101 }, { offset: -1 }])("rejects %j in schema validation", async (args) => {

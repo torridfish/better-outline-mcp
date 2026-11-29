@@ -220,6 +220,39 @@ describe("read_history diff", () => {
     expect(foreign.text).toMatch(/is not a revision of this document/);
   });
 
+  it("passes on an error other than 403 or 404 while it loads an older revision", async () => {
+    const result = await history({ document: "cOEBRahSNV", since: uuid(7) }, { "/api/revisions.info": () => jsonResponse(500, { error: "x", message: "boom" }) });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/HTTP 500/);
+    expect(result.text).not.toMatch(/is not a revision of this document/);
+  });
+
+  it("finds the last edit of the user in the collaborators of a revision", async () => {
+    const merged = [{ ...revisions[0]!, collaborators: [other, { id: ids.user, name: "Test User" }] }, ...revisions.slice(1)];
+    const result = await history({ document: "cOEBRahSNV", since: "my_last_edit" }, { "/api/revisions.list": (body: { offset: number }) => merged.slice(body.offset, body.offset + 100) });
+    expect(result.text).toContain(`Changes from revision ${uuid(3)}`);
+  });
+
+  it("names an unknown author of unsaved changes", async () => {
+    const result = await history({ document: "cOEBRahSNV", since: uuid(3) }, { "/api/documents.info": () => document({ text: "x", updatedAt: "2026-11-29T08:00:00Z", updatedBy: null }) });
+    expect(result.text.split("\n")[2]).toBe("changes after the newest revision (2026-11-29 08:00 UTC), by: unknown.");
+  });
+
+  it("qualifies the authors when the start is older than the revisions that were read, and accepts an older end", async () => {
+    const many = Array.from({ length: 500 }, (_, i) => r(`${String(i).padStart(8, "0")}-0000-4000-8000-000000000000`, new Date(Date.parse("2026-11-28T00:00:00Z") - i * 60_000).toISOString()));
+    const start = r(uuid(7), "2026-01-01T00:00:00Z");
+    const end = r(uuid(8), "2026-02-01T00:00:00Z");
+    const routes = {
+      "/api/revisions.list": (body: { offset: number; limit: number }) => many.slice(body.offset, body.offset + body.limit),
+      "/api/revisions.info": (body: { id: string }) => (body.id === uuid(7) ? { ...start, text: "old" } : body.id === uuid(8) ? { ...end, text: "older end" } : jsonResponse(404, { error: "not_found" })),
+    };
+    const toCurrent = await history({ document: "cOEBRahSNV", since: uuid(7) }, routes);
+    expect(toCurrent.text).toContain("More than 500 revisions in between: the authors are from the newest 500 only: Test User, Other User.");
+    const toEnd = await history({ document: "cOEBRahSNV", since: uuid(7), until: uuid(8) }, routes);
+    expect(toEnd.isError, toEnd.text).toBe(false);
+    expect(toEnd.text).toContain(`to revision ${uuid(8)}`);
+  });
+
   it("stops reading revisions at the page that has the start", async () => {
     const many = Array.from({ length: 250 }, (_, i) => r(`${String(i).padStart(8, "0")}-0000-4000-8000-000000000000`, new Date(Date.parse("2026-11-28T00:00:00Z") - i * 60_000).toISOString()));
     const result = await history(

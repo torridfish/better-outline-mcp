@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { blockDiff, diffLines, unifiedDiff } from "../outline/diff.js";
+import { OutlineApiError } from "../outline/client.js";
 import { isUuid } from "../outline/ids.js";
 import { splitLines } from "../outline/markdown.js";
 import type { OutlineDocument, OutlineUserRef } from "../outline/types.js";
@@ -113,12 +114,12 @@ async function listRevisions(document: OutlineDocument, input: Input, context: T
  * and reading stops when the start is found.
  * @returns the start revision and the newer revisions, newest first.
  */
-async function findStart(document: OutlineDocument, since: Since, context: ToolContext): Promise<{ revision: OutlineRevision; newer: OutlineRevision[] }> {
+async function findStart(document: OutlineDocument, since: Since, context: ToolContext): Promise<{ revision: OutlineRevision; newer: OutlineRevision[]; capped: boolean }> {
   const read: OutlineRevision[] = [];
   const matches = (revision: OutlineRevision): boolean => {
     switch (since.kind) {
       case "mine":
-        return (revision.createdById ?? revision.createdBy?.id) === context.user.id;
+        return (revision.createdById ?? revision.createdBy?.id) === context.user.id || (revision.collaborators ?? []).some((user) => user.id === context.user.id);
       case "revision":
         return revision.id === since.id;
       case "time":
@@ -130,7 +131,7 @@ async function findStart(document: OutlineDocument, since: Since, context: ToolC
     const page = await context.client.post<OutlineRevision[]>("revisions.list", { documentId: document.id, sort: "createdAt", direction: "DESC", limit: 100, offset: read.length });
     for (const revision of page.data) {
       if (matches(revision)) {
-        return { revision, newer: read };
+        return { revision, newer: read, capped: false };
       }
       read.push(revision);
     }
@@ -144,17 +145,31 @@ async function findStart(document: OutlineDocument, since: Since, context: ToolC
       throw new ToolInputError(`The user has no saved revision in the last ${plural(read.length, "revision")} of this document. Give a date or a revision id as since.`);
     case "revision": {
       // An older revision: load it directly and check that it belongs to this document.
-      const revision = await context.client
-        .post<OutlineRevision>("revisions.info", { id: since.id })
-        .then((response) => response.data)
-        .catch(() => undefined);
-      if (!revision || revision.documentId !== document.id) {
+      const revision = await loadRevision(since.id, document, context);
+      if (!revision) {
         throw new ToolInputError(`The revision ${since.id} is not a revision of this document. Call read_history without since to list the revision ids.`);
       }
-      return { revision, newer: read };
+      // The revisions in between are known only up to the newest MAX_REVISIONS.
+      return { revision, newer: read, capped: read.length >= MAX_REVISIONS };
     }
     case "time":
       throw new ToolInputError(`No saved revision is older than ${since.text}${read.length >= MAX_REVISIONS ? ` among the last ${MAX_REVISIONS} revisions` : ""}. Give a later time.`);
+  }
+}
+
+/**
+ * Loads one revision and checks that it belongs to the document.
+ * @returns undefined when it does not exist or belongs to another document; other errors are passed on.
+ */
+async function loadRevision(id: string, document: OutlineDocument, context: ToolContext): Promise<OutlineRevision | undefined> {
+  try {
+    const revision = (await context.client.post<OutlineRevision>("revisions.info", { id })).data;
+    return revision.documentId === document.id ? revision : undefined;
+  } catch (error) {
+    if (error instanceof OutlineApiError && (error.status === 403 || error.status === 404)) {
+      return undefined;
+    }
+    throw error;
   }
 }
 
@@ -188,16 +203,26 @@ async function showDiff(document: OutlineDocument, since: Since, until: string |
     }
   }
 
-  const { revision: start, newer } = await findStart(document, since, context);
+  const { revision: start, newer, capped } = await findStart(document, since, context);
   let inRange = newer;
   let endRequest: Promise<OutlineRevision> | undefined;
+  let rangeKnown = !capped;
   if (until) {
     const index = newer.findIndex((revision) => revision.id === until);
-    if (index < 0) {
-      throw new ToolInputError(`The revision ${until} is not newer than the start revision ${start.id}. until must be a later revision of the same document.`);
+    if (index >= 0) {
+      inRange = newer.slice(index);
+      rangeKnown = true;
+      endRequest = context.client.post<OutlineRevision>("revisions.info", { id: newer[index]!.id }).then((response) => response.data);
+    } else {
+      // An end older than the newest revisions that were read: load it and check its document and time.
+      const end = capped ? await loadRevision(until, document, context) : undefined;
+      if (!end || Date.parse(end.createdAt) <= Date.parse(start.createdAt)) {
+        throw new ToolInputError(`The revision ${until} is not newer than the start revision ${start.id}. until must be a later revision of the same document.`);
+      }
+      inRange = [];
+      rangeKnown = false;
+      endRequest = Promise.resolve(end);
     }
-    inRange = newer.slice(index);
-    endRequest = context.client.post<OutlineRevision>("revisions.info", { id: newer[index]!.id }).then((response) => response.data);
   }
   const [startRevision, end] = await Promise.all([
     start.text !== undefined ? start : context.client.post<OutlineRevision>("revisions.info", { id: start.id }).then((response) => response.data),
@@ -218,10 +243,12 @@ async function showDiff(document: OutlineDocument, since: Since, until: string |
   // Changes that are newer than the newest revision.
   const newest = inRange[0] ?? start;
   const unsaved = !end && Date.parse(document.updatedAt) > Date.parse(newest.createdAt) + 1000;
-  if (unsaved && document.updatedBy) {
+  if (unsaved) {
     authors.add(personName(document.updatedBy));
   }
-  if (inRange.length > 0 || unsaved) {
+  if (!rangeKnown) {
+    header.push(`More than ${MAX_REVISIONS} revisions in between: the authors are from the newest ${MAX_REVISIONS} only${authors.size > 0 ? `: ${[...authors].join(", ")}` : ""}.`);
+  } else if (inRange.length > 0 || unsaved) {
     const parts = [inRange.length > 0 ? `${plural(inRange.length, "revision")} in between` : "", unsaved ? `changes after the newest revision (${timestamp(document.updatedAt)})` : ""].filter(Boolean);
     header.push(`${parts.join(" and ")}, by: ${[...authors].join(", ")}.`);
   }
