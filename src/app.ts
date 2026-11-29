@@ -2,6 +2,7 @@ import { createMcpHandler, type McpHttpHandler } from "@modelcontextprotocol/ser
 import { Authenticator, bearerChallenge, bearerToken, type AuthUser } from "./auth.js";
 import type { Config } from "./config.js";
 import { OutlineApiError, OutlineClient, type FetchLike } from "./outline/client.js";
+import { Workspace } from "./outline/workspace.js";
 import { createMcpServer } from "./server.js";
 
 export interface AppOptions {
@@ -111,13 +112,15 @@ export function createApp(config: Config, options: AppOptions = {}): App {
         throw new Error("MCP request is missing auth info");
       }
       const token = authInfo.token;
+      const client = new OutlineClient(config, token, {
+        fetch: fetchImpl,
+        signal: requestInfo?.signal,
+        // The next request with this token is checked again, and gets a 401 that starts a token refresh.
+        onUnauthorized: () => authenticator.invalidate(token),
+      });
       return createMcpServer({
-        client: new OutlineClient(config, token, {
-          fetch: fetchImpl,
-          signal: requestInfo?.signal,
-          // The next request with this token is checked again, and gets a 401 that starts a token refresh.
-          onUnauthorized: () => authenticator.invalidate(token),
-        }),
+        client,
+        workspace: new Workspace(client),
         user,
         publicUrl: config.publicUrl,
       });

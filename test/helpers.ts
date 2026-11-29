@@ -101,3 +101,46 @@ export async function readRpc(response: Response): Promise<any> {
   }
   return JSON.parse(text);
 }
+
+export interface ToolCallResult {
+  /** The text of all content blocks, joined with a blank line. */
+  text: string;
+  isError: boolean;
+  /** The HTTP status of the MCP response. */
+  status: number;
+  raw: any;
+}
+
+/**
+ * Calls one tool through the whole stack: HTTP app, token check, MCP handler, input validation, tool.
+ * `routes` is the fake Outline. A route for `auth.info` is added when it is missing.
+ */
+export async function callTool(
+  routes: Record<string, Route>,
+  name: string,
+  args: Record<string, unknown> = {},
+  options: { token?: string; app?: { fetch: (request: Request) => Promise<Response> } } = {},
+): Promise<ToolCallResult & { calls: RecordedCall[] }> {
+  const { createApp } = await import("../src/app.js");
+  const outline = fakeOutline({ "/api/auth.info": () => authInfo, ...routes });
+  const app = options.app ?? createApp(testConfig, { fetch: outline.fetch });
+  const response = await app.fetch(mcpRequest("tools/call", { name, arguments: args }, { token: options.token ?? "tok" }));
+  const raw = response.status === 200 ? await readRpc(response) : await response.json().catch(() => undefined);
+  const content: Array<{ type: string; text?: string }> = raw?.result?.content ?? [];
+  return {
+    text: content.map((block) => block.text ?? "").join("\n\n"),
+    isError: raw?.result?.isError === true || raw?.error !== undefined,
+    status: response.status,
+    raw,
+    calls: outline.calls.filter((call) => !call.url.endsWith("/api/auth.info")),
+  };
+}
+
+/** Finds the definition of one tool in `tools/list`. */
+export async function toolDefinition(name: string): Promise<any> {
+  const { createApp } = await import("../src/app.js");
+  const outline = fakeOutline({ "/api/auth.info": () => authInfo });
+  const response = await createApp(testConfig, { fetch: outline.fetch }).fetch(mcpRequest("tools/list", {}, { token: "tok" }));
+  const tools: Array<{ name: string }> = (await readRpc(response)).result.tools;
+  return tools.find((tool) => tool.name === name);
+}
