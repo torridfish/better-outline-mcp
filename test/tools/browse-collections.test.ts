@@ -95,7 +95,7 @@ describe("browse_collections without a target", () => {
   it("shows the top levels of every collection when only depth is given", async () => {
     const result = await browse({ depth: 1 });
     expect(result.text).toBe(
-      ["2 collections, top 1 level of each:", "", "[D2vpoD4pxc] music", "  - [mKdTAojAQw] guitar (+2 below)", "", "[Sch00lAbcd] school", "  (no published documents)"].join("\n"),
+      ["2 collections, top 1 level of each:", "", "[D2vpoD4pxc] music | 3 published documents", "  - [mKdTAojAQw] guitar (+2 below)", "", "[Sch00lAbcd] school", "  (no published documents; drafts are not in the tree)"].join("\n"),
     );
     expect((await browse({ depth: 2 })).text.split("\n")[0]).toBe("2 collections, top 2 levels of each:");
   });
@@ -112,10 +112,31 @@ describe("browse_collections without a target", () => {
 });
 
 describe("browse_collections with a collection", () => {
-  it("shows two levels by default, with the number of hidden documents, in two API calls", async () => {
+  it("shows two levels by default, with the number of hidden documents, in three API calls", async () => {
     const result = await browse({ collection: "D2vpoD4pxc" });
     expect(result.text).toBe(["[D2vpoD4pxc] music", "3 published documents, showing 2 levels:", "- [mKdTAojAQw] guitar", "  - [xx1Ea07nhJ] note (+1 below)"].join("\n"));
-    expect(paths(result)).toEqual(["collections.info", "collections.documents"]);
+    expect(paths(result)).toEqual(["collections.info", "collections.documents", "documents.list"]);
+  });
+
+  it("marks documents without text as empty, from one documents.list call", async () => {
+    const list = (body: { filters: unknown[] }) => {
+      expect(body.filters).toEqual([{ field: "collectionId", operator: "eq", value: ids.music }]);
+      return jsonResponse(200, { data: [{ id: ids.guitar, text: "  \n" }, { id: ids.note, text: "Notes." }, { id: ids.day, text: "" }], pagination: { total: 3 } });
+    };
+    const result = await browse({ collection: "D2vpoD4pxc", depth: 3 }, { "/api/documents.list": list });
+    expect(result.text).toBe(["[D2vpoD4pxc] music", "3 published documents, showing all levels:", "- [mKdTAojAQw] guitar (empty)", "  - [xx1Ea07nhJ] note", "    - [cOEBRahSNV] 2026-11-28 (empty)"].join("\n"));
+    const overview = await browse({ depth: 1 }, { "/api/documents.list": list });
+    expect(overview.text).toContain("[D2vpoD4pxc] music | 3 published documents\n  - [mKdTAojAQw] guitar (empty) (+2 below)");
+    // The school collection has no documents, so it is not looked up.
+    expect(paths(overview).filter((path) => path === "documents.list")).toHaveLength(1);
+  });
+
+  it("shows no marks when documents.list has no text or fails", async () => {
+    for (const route of [() => jsonResponse(200, { data: [{ id: ids.guitar }], pagination: { total: 1 } }), () => jsonResponse(500, { error: "x", message: "boom" })]) {
+      const result = await browse({ collection: "D2vpoD4pxc" }, { "/api/documents.list": route });
+      expect(result.isError).toBe(false);
+      expect(result.text).not.toContain("(empty)");
+    }
   });
 
   it("says that all levels are shown when nothing is hidden", async () => {
@@ -183,12 +204,17 @@ describe("browse_collections with a document", () => {
   it("shows the tree below a document, and where the document is", async () => {
     const result = await browse({ document: "https://outline.example.com/doc/note-xx1Ea07nhJ" });
     expect(result.text).toBe(["[xx1Ea07nhJ] note (in: music › guitar)", "1 document below, showing all levels:", "- [cOEBRahSNV] 2026-11-28"].join("\n"));
-    expect(paths(result).sort()).toEqual(["collections.documents", "collections.info", "documents.info"]);
+    expect(paths(result).sort()).toEqual(["collections.documents", "collections.info", "documents.info", "documents.list"]);
   });
 
   it("limits the depth below a document", async () => {
     const result = await browse({ document: "mKdTAojAQw", depth: 1 });
     expect(result.text).toBe(["[mKdTAojAQw] guitar (in: music)", "2 documents below, showing 1 level:", "- [xx1Ea07nhJ] note (+1 below)"].join("\n"));
+  });
+
+  it("marks the document itself as empty from its own text", async () => {
+    const result = await browse({ document: "EmptyDoc01" }, { "/api/documents.info": () => document({ urlId: "EmptyDoc01", text: "" }) });
+    expect(result.text.split("\n")[0]).toBe("[cOEBRahSNV] 2026-11-28 (empty) (in: music › guitar › note)");
   });
 
   it("says so when nothing is below the document", async () => {
@@ -317,8 +343,10 @@ describe("browse_collections output limit", () => {
     );
     // The first batch of 4 is read. c0 uses 299 lines, c1 the last line, c2 and c3 are counted, and no later tree is read.
     expect(paths(result).filter((path) => path === "collections.documents")).toHaveLength(4);
-    expect(result.text).toContain("[Collection1] c1\n  - [AAAAAAAAA0] doc 0\n\n");
-    expect(result.text).toContain("[Collection2] c2\n  (7 published documents, not shown: give collection to see them)");
+    // Empty documents are looked up only for the collections that the output shows: c0 and c1.
+    expect(paths(result).filter((path) => path === "documents.list")).toHaveLength(2);
+    expect(result.text).toContain("[Collection1] c1 | 7 published documents\n  - [AAAAAAAAA0] doc 0\n\n");
+    expect(result.text).toContain("[Collection2] c2 | 7 published documents\n  (not shown: give collection to see them)");
     expect(result.text).toContain("[Collection9] c9\n  (not shown: give collection to see it)");
     expect(result.text.split("\n").at(-1)).toBe(`Output stopped after ${MAX_NODES} documents. Give collection to see one collection, or use a smaller depth.`);
   });

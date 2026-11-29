@@ -49,7 +49,8 @@ describe("list_templates list", () => {
 
   it("points to the next page, and explains no result", async () => {
     expect((await run({ limit: 1 })).text.split("\n")[0]).toBe("2 templates. Use offset=1 for the next page.");
-    expect((await run({}, { "/api/templates.list": () => [] })).text).toBe("No templates match.");
+    expect((await run({}, { "/api/templates.list": () => [] })).text).toBe("There are no templates that the user can read.");
+    expect((await run({ query: "weekly" }, { "/api/templates.list": () => [] })).text).toBe("No templates match.");
     expect((await run({ offset: 9 }, { "/api/templates.list": () => [] })).text).toBe("No templates at offset 9.");
   });
 });

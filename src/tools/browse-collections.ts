@@ -31,6 +31,11 @@ function countNodes(nodes: NavigationNode[]): number {
   return nodes.reduce((total, node) => total + 1 + countNodes(node.children ?? []), 0);
 }
 
+/** The number of nodes in the top `depth` levels: the lines that renderTree writes without a limit. */
+function visibleNodes(nodes: NavigationNode[], depth: number): number {
+  return depth < 1 ? 0 : nodes.reduce((total, node) => total + 1 + visibleNodes(node.children ?? [], depth - 1), 0);
+}
+
 interface Rendered {
   lines: string[];
   /** True when MAX_NODES stopped the output. */
@@ -43,7 +48,7 @@ interface Rendered {
  * Renders a tree as an indented list. A node whose children are below the depth limit gets "(+N below)",
  * where N is the number of documents below it.
  */
-export function renderTree(nodes: NavigationNode[], depth: number, budget: { left: number }, indent = 0): Rendered {
+export function renderTree(nodes: NavigationNode[], depth: number, budget: { left: number }, indent = 0, empty?: ReadonlySet<string>): Rendered {
   const lines: string[] = [];
   let collapsed = false;
   if (depth < 1) {
@@ -57,9 +62,10 @@ export function renderTree(nodes: NavigationNode[], depth: number, budget: { lef
     const children = node.children ?? [];
     const hide = depth === 1 && children.length > 0;
     collapsed ||= hide;
-    lines.push(`${"  ".repeat(indent)}- [${shortId(node)}] ${displayTitle(node.title)}${hide ? ` (+${countNodes(children)} below)` : ""}`);
+    const marks = `${empty?.has(node.id) ? " (empty)" : ""}${hide ? ` (+${countNodes(children)} below)` : ""}`;
+    lines.push(`${"  ".repeat(indent)}- [${shortId(node)}] ${displayTitle(node.title)}${marks}`);
     if (depth > 1 && children.length > 0) {
-      const below = renderTree(children, depth - 1, budget, indent + 1);
+      const below = renderTree(children, depth - 1, budget, indent + 1, empty);
       lines.push(...below.lines);
       collapsed ||= below.collapsed;
       if (below.truncated) {
@@ -83,6 +89,26 @@ function collectionLine(collection: OutlineCollection, context: ToolContext): st
   ].filter(Boolean);
   const description = truncate((collection.description ?? "").replace(/\s+/g, " ").trim(), 100);
   return [`[${shortId(collection)}] ${displayTitle(collection.name)}`, ...marks, ...(description ? [`about: ${description}`] : [])].join(" | ");
+}
+
+/**
+ * The ids of the published documents of a collection that have no text, so that the tree can mark them "(empty)".
+ * documents.list returns the text of each document, 100 per call. A large collection is not read: it returns undefined, and the tree has no marks.
+ */
+async function emptyDocuments(collectionId: string, total: number, context: ToolContext): Promise<Set<string> | undefined> {
+  if (total === 0 || total > MAX_NODES) {
+    return undefined;
+  }
+  try {
+    const documents = await context.client.list<{ id: string; text?: string }>("documents.list", { filters: [{ field: "collectionId", operator: "eq", value: collectionId }] }, MAX_NODES);
+    if (documents.some((document) => typeof document.text !== "string")) {
+      return undefined;
+    }
+    return new Set(documents.filter((document) => document.text!.trim() === "").map((document) => document.id));
+  } catch {
+    // The marks are extra information: a failed lookup must not lose the tree.
+    return undefined;
+  }
 }
 
 function levels(depth: number, collapsed: boolean): string {
@@ -123,24 +149,36 @@ async function listCollections(depth: number | undefined, context: ToolContext):
     }
     // A tree that fails does not fail the others.
     const trees = await Promise.allSettled(batch.map((collection) => workspace.tree(collection.id)));
+    // Look up empty documents only for the trees that the output will show.
+    let left = budget.left;
+    const empties = await Promise.all(
+      trees.map((result, index) => {
+        if (result.status === "rejected" || !result.value || result.value.length === 0 || left <= 0) {
+          return undefined;
+        }
+        left -= visibleNodes(result.value, depth);
+        return emptyDocuments(batch[index]!.id, countNodes(result.value), context);
+      }),
+    );
     batch.forEach((collection, index) => {
-      const header = collectionLine(collection, context);
       const result = trees[index]!;
       if (result.status === "rejected" || result.value === undefined) {
-        blocks.push(`${header}\n  (the tree is not readable)`);
+        blocks.push(`${collectionLine(collection, context)}\n  (the tree is not readable)`);
         return;
       }
       const tree = result.value;
+      const empty = empties[index];
       if (tree.length === 0) {
-        blocks.push(`${header}\n  (no published documents)`);
+        blocks.push(`${collectionLine(collection, context)}\n  (no published documents; drafts are not in the tree)`);
         return;
       }
+      const header = `${collectionLine(collection, context)} | ${plural(countNodes(tree), "published document")}`;
       if (budget.left <= 0) {
         truncated = true;
-        blocks.push(`${header}\n  (${plural(countNodes(tree), "published document")}, not shown: give collection to see them)`);
+        blocks.push(`${header}\n  (not shown: give collection to see them)`);
         return;
       }
-      const rendered = renderTree(tree, depth, budget, 1);
+      const rendered = renderTree(tree, depth, budget, 1, empty);
       truncated ||= rendered.truncated;
       blocks.push([header, ...rendered.lines].join("\n"));
     });
@@ -158,7 +196,7 @@ async function showCollection(collection: OutlineCollection, depth: number, cont
   if (total === 0) {
     return `${header}\nNo published documents. ${NOT_IN_TREE} For drafts and archived documents use search_documents with status.`;
   }
-  const rendered = renderTree(tree, depth, { left: MAX_NODES });
+  const rendered = renderTree(tree, depth, { left: MAX_NODES }, 0, await emptyDocuments(collection.id, total, context));
   return [header, `${plural(total, "published document")}, ${levels(depth, rendered.collapsed)}:`, ...rendered.lines, ...(rendered.truncated ? ["", truncatedNote(depth, "one")] : [])].join("\n");
 }
 
@@ -199,12 +237,13 @@ async function showDocument(reference: string, depth: number, context: ToolConte
     throw new ToolInputError(`The document ${name} is not in the tree of its collection. Use read_document to read it.`);
   }
   const location = [...(collection ? [collection.name] : []), ...found.ancestors].map(displayTitle).join(" › ");
-  const header = `[${shortId(found.node)}] ${displayTitle(found.node.title)}${location ? ` (in: ${location})` : ""}`;
   const children = found.node.children ?? [];
+  const empty = children.length > 0 ? await emptyDocuments(document.collectionId, countNodes(tree), context) : undefined;
+  const header = `[${shortId(found.node)}] ${displayTitle(found.node.title)}${typeof document.text === "string" && document.text.trim() === "" ? " (empty)" : ""}${location ? ` (in: ${location})` : ""}`;
   if (children.length === 0) {
     return `${header}\nNo documents below this document.`;
   }
-  const rendered = renderTree(children, depth, { left: MAX_NODES });
+  const rendered = renderTree(children, depth, { left: MAX_NODES }, 0, empty);
   return [header, `${plural(countNodes(children), "document")} below, ${levels(depth, rendered.collapsed)}:`, ...rendered.lines, ...(rendered.truncated ? ["", truncatedNote(depth, "one")] : [])].join("\n");
 }
 
@@ -215,7 +254,7 @@ export const registerBrowseCollections: ToolRegistrar = (server, context) => {
       title: "Browse collections",
       description:
         "Shows how the workspace is organized. Without parameters: the list of collections, with a mark on those where the user cannot create documents. " +
-        "With collection or document: the tree of published documents below it, as an indented list of ids in [brackets] and titles. With depth alone: the top levels of every collection. " +
+        "With collection or document: the tree of published documents below it, as an indented list of ids in [brackets] and titles; (empty) marks a document without text. With depth alone: the top levels of every collection. " +
         "Use it to find where a document is or where a new one belongs. To find documents by content, date or status, use search_documents.",
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       inputSchema,

@@ -203,6 +203,8 @@ async function formatHit(hit: Hit, detailed: boolean, context: ToolContext): Pro
   }
   if (location) {
     facts.unshift(`in: ${location}`);
+  } else if (!document.collectionId) {
+    facts.unshift("in: no collection");
   }
   const lines = [`[${shortId(document)}] ${displayTitle(document.title)}`, `  ${facts.join(" | ")}`];
 

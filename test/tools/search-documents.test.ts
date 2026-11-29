@@ -250,9 +250,9 @@ describe("search_documents output", () => {
     expect(result.text).toContain("[6tKrYmG8RH] plan\n  in: music | updated 2026-11-29 | rev 24 | draft");
   });
 
-  it("omits the location for a document without a collection", async () => {
+  it("says that a draft without a collection has none", async () => {
     const result = await search({ "/api/documents.list": page([document({ collectionId: null, publishedAt: null })], 1) }, { status: "draft" });
-    expect(result.text).toContain("[cOEBRahSNV] 2026-11-28\n  updated 2026-11-29 | rev 24 | draft");
+    expect(result.text).toContain("[cOEBRahSNV] 2026-11-28\n  in: no collection | updated 2026-11-29 | rev 24 | draft");
   });
 
   it("returns no structured content", async () => {

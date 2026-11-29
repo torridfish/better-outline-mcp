@@ -82,7 +82,10 @@ async function listTemplates(input: Input, context: ToolContext): Promise<string
   const templates = response.data;
   const total = response.pagination?.total;
   if (templates.length === 0) {
-    return offset > 0 ? `No templates at offset ${offset}.` : "No templates match.";
+    if (offset > 0) {
+      return `No templates at offset ${offset}.`;
+    }
+    return body.collectionId || body.query ? "No templates match." : "There are no templates that the user can read.";
   }
   await context.workspace.prepareCollections(templates.map((template) => template.collectionId));
   const lines = await Promise.all(templates.map((template) => templateLine(template, context)));
