@@ -13,9 +13,9 @@ function run(args: Record<string, unknown>, routes: Record<string, Route> = {}) 
 }
 
 describe("manage_collection definition", () => {
-  it("is a write tool that is not destructive", async () => {
+  it("is a write tool that can overwrite fields", async () => {
     const tool = await toolDefinition("manage_collection");
-    expect(tool.annotations).toEqual({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
+    expect(tool.annotations).toEqual({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false });
     expect(tool.inputSchema.required).toEqual(["action"]);
     expect(JSON.stringify(tool).length).toBeLessThan(2000);
   });
@@ -36,8 +36,28 @@ describe("manage_collection", () => {
 
   it("updates the given fields only, and clears with empty strings", async () => {
     const { calls, result } = run({ action: "update", collection: "D2vpoD4pxc", access: "read", description: "", color: "#00AA11", icon: "" });
-    expect((await result).text).toBe("Updated description, access, icon, color of the collection [D2vpoD4pxc] music | members can read.");
+    expect((await result).text).toBe("Updated the description, access, icon and color of the collection [D2vpoD4pxc] music | members can read.");
     expect(calls[0]!.body).toEqual({ id: ids.music, description: null, permission: "read", icon: null, color: "#00AA11" });
+  });
+
+  it("leaves cleared fields out on create, because Outline refuses a null icon there", async () => {
+    const { calls, result } = run({ action: "create", name: "Plain", icon: "", description: "", color: "", access: "private" });
+    expect((await result).isError).toBeFalsy();
+    expect(calls[0]!.body).toEqual({ permission: null, name: "Plain" });
+  });
+
+  it("accepts a 3-digit hex color like Outline", async () => {
+    const { calls, result } = run({ action: "update", collection: "D2vpoD4pxc", color: "#F0a" });
+    expect((await result).text).toBe("Updated the color of the collection [D2vpoD4pxc] music | members can read.");
+    expect(calls[0]!.body).toEqual({ id: ids.music, color: "#F0a" });
+  });
+
+  it("refuses to change an archived collection before any change", async () => {
+    const { calls, result } = run({ action: "update", collection: "D2vpoD4pxc", description: "x" }, { "/api/collections.info": () => jsonResponse(200, { data: { ...collections[0], archivedAt: "2026-11-01T00:00:00.000Z" } }) });
+    const r = await result;
+    expect(r.isError).toBe(true);
+    expect(r.text).toBe("music is archived, and Outline does not change an archived collection. Restore it in Outline first.");
+    expect(calls).toHaveLength(0);
   });
 
   it("refuses to rename or change the access of a personal collection", async () => {

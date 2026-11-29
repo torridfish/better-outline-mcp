@@ -29,6 +29,13 @@ describe("describeError", () => {
     expect(describeError(api(status))).toMatch(pattern);
   });
 
+  it("names the collection rights for a 403 on collections.create and collections.update", () => {
+    const forbidden = (endpoint: string) => describeError(new OutlineApiError(endpoint, 403, "authorization_error", "Authorization error"));
+    expect(forbidden("collections.create")).toContain("may not create collections");
+    expect(forbidden("collections.create")).not.toContain("trash");
+    expect(forbidden("collections.update")).toContain("manager of the collection");
+  });
+
   it("names the write scope for a 403 on an endpoint that changes data, and not for one that reads", () => {
     const forbidden = (endpoint: string) => describeError(new OutlineApiError(endpoint, 403, "authorization_error", "Authorization error"));
     for (const endpoint of ["documents.update", "documents.create", "comments.create", "collections.delete", "documents.move"]) {

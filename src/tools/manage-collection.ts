@@ -13,8 +13,8 @@ const inputSchema = z.object({
   access: z
     .enum(["read_write", "read", "private"])
     .optional()
-    .describe('What all workspace members can do: "read_write" (edit), "read" (only read), or "private" (only invited members see it). Default for "create": "read_write".'),
-  icon: z.string().optional().describe("An emoji or an Outline icon name."),
+    .describe('What all workspace members can do: "read_write" (edit), "read" (only read), or "private" (hidden from other members; workspace admins still see it). Default for "create": "read_write".'),
+  icon: z.string().optional().describe('An emoji (safest), or an Outline icon name such as "collection", "book", "code" or "beaker". Outline refuses other names.'),
   color: z.string().optional().describe('The icon color as a hex value, for example "#FF0000".'),
 });
 
@@ -45,13 +45,19 @@ async function manage(input: Input, context: ToolContext): Promise<string> {
     body.icon = input.icon.trim() === "" ? null : input.icon.trim();
   }
   if (input.color !== undefined) {
-    if (input.color !== "" && !/^#[0-9a-fA-F]{6}$/.test(input.color)) {
+    if (input.color !== "" && !/^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})$/.test(input.color)) {
       throw new ToolInputError(`color "${input.color}" is not a hex color such as "#FF0000".`);
     }
     body.color = input.color === "" ? null : input.color;
   }
 
   if (input.action === "create") {
+    // collections.create does not accept null for icon. A new collection has no value to remove, so leave cleared fields out.
+    for (const key of Object.keys(body)) {
+      if (body[key] === null && key !== "permission") {
+        delete body[key];
+      }
+    }
     if (input.collection !== undefined) {
       throw new ToolInputError('action "create" does not accept collection. Use action "update" to change an existing collection.');
     }
@@ -72,11 +78,13 @@ async function manage(input: Input, context: ToolContext): Promise<string> {
   if (collection.ownerId && (body.name !== undefined || body.permission !== undefined)) {
     throw new ToolInputError(`${displayTitle(collection.name)} is a personal collection: its name and access cannot change.`);
   }
+  if (collection.archivedAt) {
+    throw new ToolInputError(`${displayTitle(collection.name)} is archived, and Outline does not change an archived collection. Restore it in Outline first.`);
+  }
   const updated = (await context.client.post<OutlineCollection>("collections.update", { id: collection.id, ...body })).data;
-  const changed = Object.keys(body)
-    .map((key) => (key === "permission" ? "access" : key))
-    .join(", ");
-  return `Updated ${changed} of the collection ${line(updated)}.`;
+  const fields = Object.keys(body).map((key) => (key === "permission" ? "access" : key));
+  const changed = fields.length > 1 ? `${fields.slice(0, -1).join(", ")} and ${fields.at(-1)}` : fields[0];
+  return `Updated the ${changed} of the collection ${line(updated)}.`;
 }
 
 export const registerManageCollection: ToolRegistrar = (server, context) => {
@@ -84,8 +92,8 @@ export const registerManageCollection: ToolRegistrar = (server, context) => {
     "manage_collection",
     {
       title: "Create or update collection",
-      description: "Creates a collection, or changes the name, description, access, icon or color of one. To archive or delete a collection, use delete_collection.",
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      description: "Creates a collection, or changes the name, description, access, icon or color of one. A change needs the right to manage the collection. To archive or delete a collection, use delete_collection.",
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
       inputSchema,
     },
     guarded(async (input: Input) => ok(await manage(input, context))),

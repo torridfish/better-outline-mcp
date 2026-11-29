@@ -54,7 +54,12 @@ export function describeError(error: unknown): string {
         return "Outline rejected the access token. The user must sign in to the MCP server again.";
       case 403: {
         // Outline also answers 403 for a resource that does not exist or is in the trash, when it checks the permission first.
-        const causes = "the user has no permission for it, or it does not exist, or it is in the trash";
+        const causes =
+          error.endpoint === "collections.create"
+            ? "the user may not create collections (a workspace admin can allow it for members)"
+            : error.endpoint === "collections.update"
+              ? "only a workspace admin or a manager of the collection can change it"
+              : "the user has no permission for it, or it does not exist, or it is in the trash";
         const scope = READ_ENDPOINT.test(error.endpoint) ? "" : ' For a change, the access token also needs the "write" scope.';
         return `Outline refused access (${error.endpoint}: ${error.message}). Possible causes: ${causes}.${scope}`;
       }
