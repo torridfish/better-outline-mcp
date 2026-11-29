@@ -141,7 +141,7 @@ export class OutlineClient {
         },
         body: JSON.stringify(body),
         redirect: "manual",
-        signal: this.signal ? AbortSignal.any([this.signal, AbortSignal.timeout(this.timeoutMs)]) : AbortSignal.timeout(this.timeoutMs),
+        signal: this.requestSignal(),
       });
 
       const retryAfter = retryAfterSeconds(response.headers.get("retry-after"), this.now());
@@ -176,6 +176,95 @@ export class OutlineClient {
       }
       return json as OutlineResponse<T>;
     }
+  }
+
+  private requestSignal(): AbortSignal {
+    return this.signal ? AbortSignal.any([this.signal, AbortSignal.timeout(this.timeoutMs)]) : AbortSignal.timeout(this.timeoutMs);
+  }
+
+  /**
+   * Downloads an attachment that is stored in Outline.
+   *
+   * Outline answers `attachments.redirect` with a redirect to a signed URL: on its own origin for local
+   * storage, or on the storage service. The access token is sent to Outline only, never to the signed URL.
+   *
+   * @throws OutlineApiError when Outline refuses, and Error when the file is larger than `maxBytes`.
+   */
+  async download(attachmentId: string, maxBytes: number): Promise<{ bytes: Uint8Array; mimeType: string }> {
+    const endpoint = "attachments.redirect";
+    let response = await this.fetchImpl(`${this.config.internalUrl}/api/${endpoint}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${this.token}`,
+        "content-type": "application/json",
+        ...OutlineClient.forwardingHeaders(this.config),
+      },
+      body: JSON.stringify({ id: attachmentId }),
+      redirect: "manual",
+      signal: this.requestSignal(),
+    });
+
+    // At most 3 redirects, each one checked.
+    for (let hop = 0; hop < 3 && response.status >= 300 && response.status < 400; hop++) {
+      const location = response.headers.get("location");
+      await response.body?.cancel();
+      if (!location) {
+        throw new OutlineApiError(endpoint, response.status, "invalid_response", "Outline sent a redirect without a location");
+      }
+      const target = new URL(location, this.config.publicUrl);
+      if (target.origin === this.config.publicUrl) {
+        // Local storage. Use the internal URL, as for all calls to Outline.
+        response = await this.fetchImpl(`${this.config.internalUrl}${target.pathname}${target.search}`, {
+          method: "GET",
+          headers: OutlineClient.forwardingHeaders(this.config),
+          redirect: "manual",
+          signal: this.requestSignal(),
+        });
+      } else if (target.protocol === "https:") {
+        response = await this.fetchImpl(target.href, { method: "GET", redirect: "manual", signal: this.requestSignal() });
+      } else {
+        throw new OutlineApiError(endpoint, response.status, "invalid_response", "Outline sent a redirect to a URL that is not HTTPS");
+      }
+    }
+
+    if (!response.ok) {
+      if (response.status === 401) {
+        this.onUnauthorized?.();
+      }
+      await response.body?.cancel();
+      throw new OutlineApiError(endpoint, response.status, `http_${response.status}`, `The attachment download answered HTTP ${response.status}`);
+    }
+    const tooLarge = () => new Error(`the file is larger than ${Math.floor(maxBytes / 1024 / 1024)} MB`);
+    const declared = Number(response.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await response.body?.cancel();
+      throw tooLarge();
+    }
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    if (response.body) {
+      const reader = response.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        size += value.byteLength;
+        if (size > maxBytes) {
+          await reader.cancel();
+          throw tooLarge();
+        }
+        chunks.push(value);
+      }
+    }
+    const bytes = new Uint8Array(size);
+    let position = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, position);
+      position += chunk.byteLength;
+    }
+    const mimeType = (response.headers.get("content-type") ?? "application/octet-stream").split(";")[0]!.trim().toLowerCase();
+    return { bytes, mimeType };
   }
 
   /** Reads all pages of a list endpoint, up to `max` items. */

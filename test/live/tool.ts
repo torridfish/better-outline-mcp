@@ -5,7 +5,10 @@ import { liveConfig, liveToken } from "./env.js";
 let app: ReturnType<typeof createApp> | undefined;
 
 /** Calls one tool of this server against the real Outline. */
-export async function liveTool(name: string, args: Record<string, unknown> = {}): Promise<{ text: string; isError: boolean }> {
+export async function liveTool(
+  name: string,
+  args: Record<string, unknown> = {},
+): Promise<{ text: string; isError: boolean; content: Array<{ type: string; text?: string; data?: string; mimeType?: string }> }> {
   app ??= createApp(liveConfig());
   const response = await app.fetch(
     new Request(`${liveConfig().publicUrl}/mcp`, {
@@ -21,8 +24,15 @@ export async function liveTool(name: string, args: Record<string, unknown> = {})
   if (message.error) {
     throw new Error(`MCP error: ${JSON.stringify(message.error)}`);
   }
-  const content: Array<{ text?: string }> = message.result.content ?? [];
-  return { text: content.map((block) => block.text ?? "").join("\n\n"), isError: message.result.isError === true };
+  const content: Array<{ type: string; text?: string; data?: string; mimeType?: string }> = message.result.content ?? [];
+  return {
+    text: content
+      .filter((block) => block.type === "text")
+      .map((block) => block.text ?? "")
+      .join("\n\n"),
+    isError: message.result.isError === true,
+    content,
+  };
 }
 
 /** The ids in [brackets] at the start of result lines. */

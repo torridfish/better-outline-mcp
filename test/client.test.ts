@@ -198,6 +198,75 @@ describe("retryAfterSeconds", () => {
   });
 });
 
+describe("OutlineClient.download", () => {
+  const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const bytes = new Uint8Array([1, 2, 3, 4]);
+  const redirect = (location: string) => () => new Response(null, { status: 302, headers: { location } });
+  const file = (headers: Record<string, string> = {}) => () => new Response(bytes, { status: 200, headers: { "content-type": "image/PNG; x=1", ...headers } });
+
+  it("follows the redirect to local storage on the internal URL, without the token", async () => {
+    const outline = fakeOutline({ "/api/attachments.redirect": redirect("https://outline.example.com/api/files.get?sig=abc"), "/api/files.get": file() });
+    const result = await new OutlineClient(testConfig, "tok", { fetch: outline.fetch }).download(id, 100);
+    expect(result).toEqual({ bytes, mimeType: "image/png" });
+    expect(outline.calls[0]).toMatchObject({ url: "http://outline:3000/api/attachments.redirect", method: "POST", body: { id }, redirect: "manual" });
+    expect(outline.calls[0]!.headers.authorization).toBe("Bearer tok");
+    expect(outline.calls[1]).toMatchObject({ url: "http://outline:3000/api/files.get?sig=abc", method: "GET", redirect: "manual" });
+    expect(outline.calls[1]!.headers).not.toHaveProperty("authorization");
+    expect(outline.calls[1]!.headers["x-forwarded-proto"]).toBe("https");
+  });
+
+  it("follows the redirect to a storage service over HTTPS, without the token and without forwarding headers", async () => {
+    const outline = fakeOutline({ "/api/attachments.redirect": redirect("https://bucket.s3.example.com/key?X-Amz-Signature=abc"), "/key": file() });
+    await new OutlineClient(testConfig, "tok", { fetch: outline.fetch }).download(id, 100);
+    expect(outline.calls[1]!.url).toBe("https://bucket.s3.example.com/key?X-Amz-Signature=abc");
+    expect(outline.calls[1]!.headers).toEqual({});
+  });
+
+  it("refuses a redirect to a URL that is not HTTPS", async () => {
+    const outline = fakeOutline({ "/api/attachments.redirect": redirect("http://169.254.169.254/latest/meta-data") });
+    await expect(new OutlineClient(testConfig, "tok", { fetch: outline.fetch }).download(id, 100)).rejects.toMatchObject({ code: "invalid_response" });
+    expect(outline.calls).toHaveLength(1);
+  });
+
+  it("stops after 3 redirects", async () => {
+    const outline = fakeOutline({ "/api/attachments.redirect": redirect("/api/files.get"), "/api/files.get": redirect("/api/files.get") });
+    await expect(new OutlineClient(testConfig, "tok", { fetch: outline.fetch }).download(id, 100)).rejects.toMatchObject({ status: 302 });
+    expect(outline.calls).toHaveLength(4);
+  });
+
+  it("refuses a redirect without a location", async () => {
+    const outline = fakeOutline({ "/api/attachments.redirect": () => new Response(null, { status: 302 }) });
+    await expect(new OutlineClient(testConfig, "tok", { fetch: outline.fetch }).download(id, 100)).rejects.toMatchObject({ code: "invalid_response" });
+  });
+
+  it("reports an error status, and calls onUnauthorized for 401", async () => {
+    const onUnauthorized = vi.fn();
+    const outline = fakeOutline({ "/api/attachments.redirect": () => jsonResponse(401, { error: "authentication_required" }) });
+    await expect(new OutlineClient(testConfig, "tok", { fetch: outline.fetch, onUnauthorized }).download(id, 100)).rejects.toMatchObject({ status: 401, endpoint: "attachments.redirect" });
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a file that declares a size over the limit, before reading it", async () => {
+    const outline = fakeOutline({ "/api/attachments.redirect": redirect("/api/files.get"), "/api/files.get": file({ "content-length": "5000000" }) });
+    await expect(new OutlineClient(testConfig, "tok", { fetch: outline.fetch }).download(id, 2 * 1024 * 1024)).rejects.toThrow("the file is larger than 2 MB");
+  });
+
+  it("stops reading a file that is larger than the limit without declaring it", async () => {
+    const big = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(1024));
+      },
+    });
+    const outline = fakeOutline({ "/api/attachments.redirect": redirect("/api/files.get"), "/api/files.get": () => new Response(big, { status: 200 }) });
+    await expect(new OutlineClient(testConfig, "tok", { fetch: outline.fetch }).download(id, 1024 * 1024)).rejects.toThrow("the file is larger than 1 MB");
+  });
+
+  it("names the type application/octet-stream when the storage sends none", async () => {
+    const outline = fakeOutline({ "/api/attachments.redirect": redirect("/api/files.get"), "/api/files.get": () => new Response(new ReadableStream({ start: (c) => c.close() }), { status: 200 }) });
+    expect(await new OutlineClient(testConfig, "tok", { fetch: outline.fetch }).download(id, 100)).toEqual({ bytes: new Uint8Array(0), mimeType: "application/octet-stream" });
+  });
+});
+
 describe("OutlineClient.list", () => {
   it("reads pages until a short page", async () => {
     const all = Array.from({ length: 230 }, (_, i) => i);
