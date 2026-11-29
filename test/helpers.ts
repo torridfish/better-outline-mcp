@@ -5,7 +5,6 @@ export const testConfig: Config = {
   publicUrl: "https://outline.example.com",
   internalUrl: "http://outline:3000",
   mcpPath: "/mcp",
-  legacyPath: "/mcp0",
   port: 8787,
   maxBodyBytes: 1024 * 1024,
 };

@@ -71,8 +71,7 @@ function sendPlain(res: ServerResponse, status: number, message: string): void {
 /** Creates the node:http request listener for an app. */
 export function createListener(app: App, publicUrl: string): (req: IncomingMessage, res: ServerResponse) => void {
   return (req, res) => {
-    // When the client disconnects, stop the work for this request: the tool calls to Outline
-    // and the upstream response of the legacy proxy.
+    // When the client disconnects, stop the work for this request: the tool calls to Outline.
     const controller = new AbortController();
     res.on("close", () => {
       if (!res.writableEnded) {

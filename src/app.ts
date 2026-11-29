@@ -15,26 +15,6 @@ export interface App {
   close: () => Promise<void>;
 }
 
-/** Headers that a proxy must not forward (RFC 9110 section 7.6.1), plus headers that fetch sets itself. */
-const HOP_BY_HOP = new Set([
-  "connection",
-  "keep-alive",
-  "proxy-authenticate",
-  "proxy-authorization",
-  "proxy-connection",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-  "host",
-  "content-length",
-]);
-
-/** Request headers that the legacy proxy never forwards: the MCP endpoint of Outline uses bearer tokens only. */
-const NOT_FORWARDED = new Set(["cookie", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "forwarded", "x-real-ip"]);
-
-class BodyTooLargeError extends Error {}
-
 function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -46,59 +26,12 @@ function rpcError(status: number, message: string, headers: Record<string, strin
   return json(status, { jsonrpc: "2.0", error: { code: -32000, message }, id: null }, headers);
 }
 
-/** The header names that a Connection header nominates as hop-by-hop. */
-function connectionTokens(headers: Headers): Set<string> {
-  return new Set(
-    (headers.get("connection") ?? "")
-      .split(",")
-      .map((token) => token.trim().toLowerCase())
-      .filter(Boolean),
-  );
-}
-
-/** Reads a request body, and stops when it is larger than `maxBytes`. */
-async function readLimited(request: Request, maxBytes: number): Promise<Uint8Array<ArrayBuffer> | undefined> {
-  if (!request.body) {
-    return undefined;
-  }
-  const declared = Number(request.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    await request.body.cancel();
-    throw new BodyTooLargeError();
-  }
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  const reader = request.body.getReader();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
-    }
-    size += value.byteLength;
-    if (size > maxBytes) {
-      await reader.cancel();
-      throw new BodyTooLargeError();
-    }
-    chunks.push(value);
-  }
-  const body = new Uint8Array(size);
-  let position = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, position);
-    position += chunk.byteLength;
-  }
-  return body;
-}
-
 /**
  * Builds the HTTP application as a web-standard `fetch` function.
  *
  * Routes:
  * - `<mcpPath>`: this MCP server. The bearer token is checked with Outline, then used for all API calls.
- * - `<legacyPath>`: a transparent proxy to the MCP server that is built into Outline (`/mcp` on the internal URL).
- * - `/.well-known/oauth-protected-resource<legacyPath>`: OAuth metadata for the legacy path.
- *   The metadata for `<mcpPath>` is served by Outline itself when `mcpPath` is "/mcp".
- * - `/.well-known/oauth-protected-resource<mcpPath>`: also served here, so that a non-default `mcpPath` works.
+ * - `/.well-known/oauth-protected-resource<mcpPath>`: the OAuth metadata of this server, with Outline as the authorization server.
  * - `/healthz`: liveness check.
  */
 export function createApp(config: Config, options: AppOptions = {}): App {
@@ -203,64 +136,6 @@ export function createApp(config: Config, options: AppOptions = {}): App {
     }
   }
 
-  async function proxyLegacy(request: Request, url: URL): Promise<Response> {
-    const rejected = rejectOrigin(request);
-    if (rejected) {
-      return rejected;
-    }
-
-    const nominated = connectionTokens(request.headers);
-    const headers: Record<string, string> = {};
-    request.headers.forEach((value, key) => {
-      const name = key.toLowerCase();
-      if (!HOP_BY_HOP.has(name) && !NOT_FORWARDED.has(name) && !nominated.has(name)) {
-        headers[key] = value;
-      }
-    });
-    Object.assign(headers, OutlineClient.forwardingHeaders(config));
-
-    let body: Uint8Array<ArrayBuffer> | undefined;
-    try {
-      body = request.method === "GET" || request.method === "HEAD" ? undefined : await readLimited(request, config.maxBodyBytes);
-    } catch (error) {
-      if (error instanceof BodyTooLargeError) {
-        return rpcError(413, "Request body is too large", { connection: "close" });
-      }
-      throw error;
-    }
-
-    let upstream: Response;
-    try {
-      upstream = await fetchImpl(`${config.internalUrl}/mcp${url.search}`, {
-        method: request.method,
-        headers,
-        body,
-        redirect: "manual",
-        signal: request.signal,
-      });
-    } catch (error) {
-      console.error("Legacy MCP proxy failed:", error instanceof Error ? error.message : error);
-      return rpcError(502, "The Outline MCP server is not reachable.");
-    }
-
-    const upstreamNominated = connectionTokens(upstream.headers);
-    const responseHeaders = new Headers();
-    upstream.headers.forEach((value, key) => {
-      const name = key.toLowerCase();
-      // fetch already decoded the body, so the original encoding and length do not apply.
-      if (HOP_BY_HOP.has(name) || upstreamNominated.has(name) || name === "content-encoding") {
-        return;
-      }
-      if (name === "www-authenticate") {
-        // Outline points to the metadata for /mcp. The client connected to legacyPath, and
-        // RFC 9728 requires the resource in the metadata to match the URL that the client uses.
-        value = value.replace('/.well-known/oauth-protected-resource/mcp"', `/.well-known/oauth-protected-resource${config.legacyPath}"`);
-      }
-      responseHeaders.append(key, value);
-    });
-    return new Response(upstream.body, { status: upstream.status, headers: responseHeaders });
-  }
-
   return {
     async fetch(request: Request): Promise<Response> {
       const url = new URL(request.url);
@@ -272,12 +147,9 @@ export function createApp(config: Config, options: AppOptions = {}): App {
       if (path === config.mcpPath) {
         return serveMcp(request);
       }
-      if (config.legacyPath && path === config.legacyPath) {
-        return proxyLegacy(request, url);
-      }
       const wellKnown = "/.well-known/oauth-protected-resource";
-      if (request.method === "GET" && (path === `${wellKnown}${config.mcpPath}` || (config.legacyPath && path === `${wellKnown}${config.legacyPath}`))) {
-        return json(200, metadata(path.slice(wellKnown.length)), { "cache-control": "public, max-age=300" });
+      if (request.method === "GET" && path === `${wellKnown}${config.mcpPath}`) {
+        return json(200, metadata(config.mcpPath), { "cache-control": "public, max-age=300" });
       }
       return json(404, { error: "Not found" });
     },

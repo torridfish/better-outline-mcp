@@ -42,7 +42,6 @@ For the differences from the MCP server that is built into Outline (the tool map
 | `OUTLINE_PUBLIC_URL` | yes | | Public origin of the Outline instance |
 | `OUTLINE_INTERNAL_URL` | no | `OUTLINE_PUBLIC_URL` | Base URL that this server uses to call Outline |
 | `MCP_PATH` | no | `/mcp` | Path of this server |
-| `LEGACY_MCP_PATH` | no | (empty) | Optional second path that proxies to the MCP server built into Outline. Empty: no proxy |
 | `PORT` | no | `8787` | Listen port |
 | `MAX_BODY_BYTES` | no | `16777216` | Largest request body that the server reads |
 

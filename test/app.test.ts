@@ -57,13 +57,6 @@ describe("MCP endpoint", () => {
     expect(response.headers.get("retry-after")).toBe("7");
   });
 
-  it.each(["https://evil.example", "null"])("rejects Origin %s on the legacy path too", async (origin) => {
-    const outline = fakeOutline({});
-    const response = await createApp(testConfig, { fetch: outline.fetch }).fetch(mcpRequest("tools/list", {}, { token: "tok", path: "/mcp0", headers: { origin } }));
-    expect(response.status).toBe(403);
-    expect(outline.calls).toHaveLength(0);
-  });
-
   it("rejects Origin null", async () => {
     const outline = fakeOutline({});
     const response = await createApp(testConfig, { fetch: outline.fetch }).fetch(mcpRequest("initialize", initializeParams, { token: "tok", headers: { origin: "null" } }));
@@ -149,12 +142,12 @@ describe("MCP endpoint", () => {
 });
 
 describe("OAuth protected resource metadata", () => {
-  it.each(["/mcp", "/mcp0"])("describes %s with Outline as the authorization server", async (path) => {
+  it("describes /mcp with Outline as the authorization server", async () => {
     const app = createApp(testConfig, { fetch: fakeOutline({}).fetch });
-    const response = await app.fetch(new Request(`https://outline.example.com/.well-known/oauth-protected-resource${path}`));
+    const response = await app.fetch(new Request("https://outline.example.com/.well-known/oauth-protected-resource/mcp"));
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
-      resource: `https://outline.example.com${path}`,
+      resource: "https://outline.example.com/mcp",
       resource_name: "Outline",
       authorization_servers: ["https://outline.example.com"],
       scopes_supported: ["read", "write"],
@@ -169,123 +162,18 @@ describe("OAuth protected resource metadata", () => {
   });
 });
 
-describe("legacy proxy", () => {
-  it("forwards the request to /mcp on the internal URL and returns the response", async () => {
-    const outline = fakeOutline({
-      "/mcp": () => jsonResponse(200, { jsonrpc: "2.0", id: 1, result: { ok: true } }, { "x-upstream": "1" }),
-    });
-    const app = createApp(testConfig, { fetch: outline.fetch });
-    const response = await app.fetch(
-      mcpRequest("tools/list", {}, {
-        token: "tok",
-        path: "/mcp0?x=1&y=2",
-        headers: {
-          "mcp-protocol-version": "2025-06-18",
-          host: "evil.example",
-          connection: "keep-alive, x-secret-hop",
-          "x-secret-hop": "1",
-          cookie: "accessToken=session",
-          "x-forwarded-host": "evil.example",
-          "x-forwarded-for": "10.0.0.1",
-        },
-      }),
-    );
-
-    expect(response.status).toBe(200);
-    expect(response.headers.get("x-upstream")).toBe("1");
-    expect(await response.json()).toEqual({ jsonrpc: "2.0", id: 1, result: { ok: true } });
-
-    const call = outline.calls[0]!;
-    expect(call.url).toBe("http://outline:3000/mcp?x=1&y=2");
-    expect(call.redirect).toBe("manual");
-    for (const name of ["connection", "x-secret-hop", "cookie", "x-forwarded-for"]) {
-      expect(call.headers).not.toHaveProperty(name);
-    }
-    expect(call.method).toBe("POST");
-    expect(call.headers.authorization).toBe("Bearer tok");
-    expect(call.headers["mcp-protocol-version"]).toBe("2025-06-18");
-    expect(call.headers["x-forwarded-proto"]).toBe("https");
-    expect(call.headers["x-forwarded-host"]).toBe("outline.example.com");
-    expect(call.headers).not.toHaveProperty("host");
-    expect(JSON.parse(call.body as string)).toMatchObject({ method: "tools/list" });
-    // The proxy does not check the token itself: Outline does.
-    expect(outline.calls).toHaveLength(1);
-  });
-
-  it("rewrites the metadata URL in the 401 challenge to the legacy path", async () => {
-    const outline = fakeOutline({
-      "/mcp": () => jsonResponse(401, { ok: false, error: "authentication_required" }, { "www-authenticate": challenge }),
-    });
-    const response = await createApp(testConfig, { fetch: outline.fetch }).fetch(mcpRequest("initialize", initializeParams, { path: "/mcp0" }));
-    expect(response.status).toBe(401);
-    expect(response.headers.get("www-authenticate")).toBe(
-      'Bearer resource_metadata="https://outline.example.com/.well-known/oauth-protected-resource/mcp0", scope="read write"',
-    );
-  });
-
-  it("removes hop-by-hop headers from the upstream response", async () => {
-    const outline = fakeOutline({
-      "/mcp": () => jsonResponse(200, { ok: 1 }, { connection: "x-internal", "x-internal": "1", "keep-alive": "timeout=5", "x-kept": "1" }),
-    });
-    const response = await createApp(testConfig, { fetch: outline.fetch }).fetch(mcpRequest("tools/list", {}, { token: "tok", path: "/mcp0" }));
-    expect(response.headers.get("x-kept")).toBe("1");
-    for (const name of ["connection", "x-internal", "keep-alive"]) {
-      expect(response.headers.get(name)).toBeNull();
-    }
-  });
-
-  it("rejects a body over the size limit with 413 and does not call Outline", async () => {
-    const outline = fakeOutline({});
-    const app = createApp({ ...testConfig, maxBodyBytes: 1024 }, { fetch: outline.fetch });
-    const response = await app.fetch(mcpRequest("tools/call", { text: "a".repeat(5000) }, { token: "tok", path: "/mcp0" }));
-    expect(response.status).toBe(413);
-    expect(outline.calls).toHaveLength(0);
-  });
-
-  it("passes the abort signal of the request to the upstream call", async () => {
-    const outline = fakeOutline({ "/mcp": () => jsonResponse(200, { ok: 1 }) });
-    const controller = new AbortController();
-    const request = new Request("https://outline.example.com/mcp0", { method: "POST", body: "{}", signal: controller.signal });
-    await createApp(testConfig, { fetch: outline.fetch }).fetch(request);
-    expect(outline.calls[0]!.signal?.aborted).toBe(false);
-    controller.abort();
-    expect(outline.calls[0]!.signal?.aborted).toBe(true);
-  });
-
-  it("forwards GET without a body", async () => {
-    const outline = fakeOutline({ "/mcp": () => jsonResponse(405, { error: "Method not allowed" }, { allow: "POST" }) });
-    const response = await createApp(testConfig, { fetch: outline.fetch }).fetch(new Request("https://outline.example.com/mcp0"));
-    expect(response.status).toBe(405);
-    expect(outline.calls[0]).toMatchObject({ method: "GET", body: undefined });
-  });
-
-  it("answers 502 when Outline is not reachable", async () => {
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    const app = createApp(testConfig, {
-      fetch: async () => {
-        throw new TypeError("fetch failed");
-      },
-    });
-    const response = await app.fetch(mcpRequest("initialize", initializeParams, { path: "/mcp0" }));
-    expect(response.status).toBe(502);
-  });
-
-  it("is off when legacyPath is empty", async () => {
-    const outline = fakeOutline({});
-    const app = createApp({ ...testConfig, legacyPath: "" }, { fetch: outline.fetch });
-    expect((await app.fetch(mcpRequest("initialize", initializeParams, { path: "/mcp0" }))).status).toBe(404);
-    expect((await app.fetch(new Request("https://outline.example.com/.well-known/oauth-protected-resource/mcp0"))).status).toBe(404);
-  });
-});
-
 describe("other routes", () => {
   it("answers the health check", async () => {
     const response = await createApp(testConfig, { fetch: fakeOutline({}).fetch }).fetch(new Request("https://outline.example.com/healthz"));
     expect(response.status).toBe(200);
   });
 
-  it("answers 404 elsewhere", async () => {
-    const response = await createApp(testConfig, { fetch: fakeOutline({}).fetch }).fetch(new Request("https://outline.example.com/api/auth.info"));
-    expect(response.status).toBe(404);
+  it("answers 404 elsewhere, also on another MCP-like path and its metadata, without calling Outline", async () => {
+    const outline = fakeOutline({});
+    const app = createApp(testConfig, { fetch: outline.fetch });
+    expect((await app.fetch(new Request("https://outline.example.com/api/auth.info"))).status).toBe(404);
+    expect((await app.fetch(mcpRequest("initialize", initializeParams, { token: "tok", path: "/mcp2" }))).status).toBe(404);
+    expect((await app.fetch(new Request("https://outline.example.com/.well-known/oauth-protected-resource/mcp2"))).status).toBe(404);
+    expect(outline.calls).toHaveLength(0);
   });
 });

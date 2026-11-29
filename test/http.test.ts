@@ -108,7 +108,7 @@ describe("node:http adapter", () => {
     });
 
     const response = await new Promise<IncomingMessage>((resolve, reject) => {
-      httpRequest({ host: "127.0.0.1", port, path: "/mcp0", method: "GET" }, resolve).on("error", reject).end();
+      httpRequest({ host: "127.0.0.1", port, path: "/stream", method: "GET" }, resolve).on("error", reject).end();
     });
     await new Promise((resolve) => response.once("data", resolve));
     expect(signal?.aborted).toBe(false);
@@ -129,7 +129,7 @@ describe("shutdown", () => {
       appClose,
     );
     const response = await new Promise<IncomingMessage>((resolve, reject) => {
-      httpRequest({ host: "127.0.0.1", port, path: "/mcp0", method: "GET" }, resolve).on("error", reject).end();
+      httpRequest({ host: "127.0.0.1", port, path: "/stream", method: "GET" }, resolve).on("error", reject).end();
     });
     response.on("error", () => {});
     await new Promise((resolve) => response.once("data", resolve));
