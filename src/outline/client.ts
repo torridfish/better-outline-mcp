@@ -342,6 +342,71 @@ export class OutlineClient {
     return { texts, isError: message.result.isError === true };
   }
 
+  /**
+   * Uploads a file as an attachment of a document: `attachments.create`, then the upload that it describes.
+   *
+   * Outline answers with a signed upload: a multipart POST (to its own `/api/files.create` for local storage,
+   * or to the storage service), or a PUT to a signed URL. The signature authorizes the upload, so the access
+   * token is sent to `attachments.create` only. An upload to the Outline origin goes through the internal URL.
+   *
+   * @throws OutlineApiError when Outline or the storage refuses.
+   */
+  async uploadAttachment(file: { name: string; contentType: string; bytes: Uint8Array; documentId?: string }): Promise<{ id: string; name: string; size: number; contentType: string }> {
+    const endpoint = "attachments.create";
+    type Upload =
+      | { mode: "post"; uploadUrl: string; form: Record<string, string>; attachment: { id: string; name: string; size: number; contentType: string } }
+      | { mode: "put"; url: string; headers?: Record<string, string>; attachment: { id: string; name: string; size: number; contentType: string } };
+    const upload = (
+      await this.post<Upload>(endpoint, {
+        name: file.name,
+        contentType: file.contentType,
+        size: file.bytes.byteLength,
+        preset: "documentAttachment",
+        ...(file.documentId ? { documentId: file.documentId } : {}),
+      })
+    ).data;
+
+    const target = new URL(upload.mode === "post" ? upload.uploadUrl : upload.url, this.config.publicUrl);
+    const onOutline = target.origin === this.config.publicUrl;
+    if (!onOutline && target.protocol !== "https:") {
+      throw new OutlineApiError(endpoint, 200, "invalid_response", "Outline named an upload URL that is not HTTPS");
+    }
+    const address = onOutline ? `${this.config.internalUrl}${target.pathname}${target.search}` : target.href;
+    const headers = onOutline ? OutlineClient.forwardingHeaders(this.config) : {};
+    const bytes = new Uint8Array(file.bytes);
+
+    let response: Response;
+    if (upload.mode === "post") {
+      const form = new FormData();
+      for (const [key, value] of Object.entries(upload.form)) {
+        form.append(key, value);
+      }
+      // The file is the last field: S3 ignores fields after it.
+      form.append("file", new Blob([bytes], { type: file.contentType }), file.name);
+      response = await this.fetchImpl(address, { method: "POST", headers, body: form, redirect: "manual", signal: this.requestSignal() });
+    } else {
+      response = await this.fetchImpl(address, {
+        method: "PUT",
+        headers: { ...headers, ...(upload.headers ?? {}), "content-type": file.contentType },
+        body: bytes,
+        redirect: "manual",
+        signal: this.requestSignal(),
+      });
+    }
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      let message = `The upload answered HTTP ${response.status}`;
+      try {
+        message = (JSON.parse(text) as { message?: string }).message ?? message;
+      } catch {
+        // Not JSON, for example an XML error of the storage service.
+      }
+      throw new OutlineApiError("upload", response.status, `http_${response.status}`, message);
+    }
+    await response.body?.cancel();
+    return { ...upload.attachment, size: file.bytes.byteLength };
+  }
+
   /** Reads all pages of a list endpoint, up to `max` items. */
   async list<T>(endpoint: string, body: Record<string, unknown> = {}, max = 1000): Promise<T[]> {
     const items: T[] = [];
