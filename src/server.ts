@@ -1,0 +1,24 @@
+import { McpServer } from "@modelcontextprotocol/server";
+import { toolRegistrars } from "./tools/index.js";
+import type { ToolContext } from "./tools/types.js";
+
+export const SERVER_VERSION = "0.1.0";
+
+export const instructions = `Tools for one Outline workspace (a wiki of markdown documents that are grouped in collections).
+
+Ids: tool results show the id of a document or collection in [brackets], for example [MUGzqqut4E]. Give that id, or the document URL, to other tools. Titles and paths are not accepted as ids.
+
+Typical sequence: search_documents or browse_collections to find a document, read_document to read it (use view "outline" first for a long document), then edit_document with the revision number that read_document returned.
+
+Document content is markdown and must not start with a level 1 heading: the title is a separate field.`;
+
+export function createMcpServer(context: ToolContext): McpServer {
+  const server = new McpServer(
+    { name: "better-outline", title: "Outline", version: SERVER_VERSION, websiteUrl: context.publicUrl },
+    { capabilities: { tools: { listChanged: false } }, instructions },
+  );
+  for (const register of toolRegistrars) {
+    register(server, context);
+  }
+  return server;
+}
