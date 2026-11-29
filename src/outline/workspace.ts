@@ -1,4 +1,5 @@
-import { OutlineApiError, type OutlineClient } from "./client.js";
+import { displayTitle } from "../tools/format.js";
+import { OutlineApiError, type OutlineClient, type Policy } from "./client.js";
 import { isUuid, parseReference, urlIdFromUrl } from "./ids.js";
 import type { NavigationNode, OutlineCollection, OutlineDocument } from "./types.js";
 
@@ -22,6 +23,8 @@ const TREE_CONCURRENCY = 4;
  */
 export class Workspace {
   private collectionsPromise?: Promise<OutlineCollection[]>;
+  /** What the user may do with each collection, by UUID. Filled by the collection lookups. */
+  private readonly abilities = new Map<string, Policy["abilities"]>();
   /** Collections that are not in the list (for example archived ones), by UUID. */
   private readonly extraCollections = new Map<string, OutlineCollection>();
   private readonly documents = new Map<string, Promise<OutlineDocument>>();
@@ -32,10 +35,41 @@ export class Workspace {
 
   constructor(private readonly client: OutlineClient) {}
 
-  /** All collections that the user can read and that are not archived. */
+  private rememberPolicies(policies: Policy[] | undefined): void {
+    for (const policy of policies ?? []) {
+      this.abilities.set(policy.id, policy.abilities);
+    }
+  }
+
+  /** All collections that the user can read and that are not archived, up to 1000. */
   collections(): Promise<OutlineCollection[]> {
-    this.collectionsPromise ??= this.client.list<OutlineCollection>("collections.list");
+    this.collectionsPromise ??= (async () => {
+      const all: OutlineCollection[] = [];
+      const limit = 100;
+      while (all.length < 1000) {
+        const page = await this.client.post<OutlineCollection[]>("collections.list", { limit, offset: all.length });
+        this.rememberPolicies(page.policies);
+        all.push(...page.data);
+        const total = page.pagination?.total;
+        if (page.data.length < limit || (total !== undefined && all.length >= total)) {
+          break;
+        }
+      }
+      return all;
+    })();
     return this.collectionsPromise;
+  }
+
+  /**
+   * Whether the user may create documents in a collection.
+   * @returns undefined when Outline did not report it for this collection.
+   */
+  canCreateDocument(collectionId: string): boolean | undefined {
+    const ability = this.abilities.get(collectionId)?.createDocument;
+    if (ability === undefined) {
+      return undefined;
+    }
+    return Array.isArray(ability) ? ability.length > 0 : ability;
   }
 
   /** @returns the collection with this UUID, or undefined when the user cannot read it. */
@@ -50,14 +84,16 @@ export class Workspace {
   async resolveCollection(reference: string): Promise<OutlineCollection> {
     const id = parseReference("collection", reference);
     const matches = (collection: OutlineCollection) => (isUuid(id) ? collection.id === id : collection.urlId === id);
-    const known = [...this.extraCollections.values()].find(matches) ?? (await this.collections()).find(matches);
+    // When the list is already loaded, use it. Do not load the whole list to find one collection.
+    const known = [...this.extraCollections.values()].find(matches) ?? (this.collectionsPromise ? (await this.collectionsPromise).find(matches) : undefined);
     if (known) {
       return known;
     }
-    // Not in the list: for example an archived collection.
-    const collection = (await this.client.post<OutlineCollection>("collections.info", { id })).data;
-    this.extraCollections.set(collection.id, collection);
-    return collection;
+    // One call. It also finds a collection that is not in the list, for example an archived one.
+    const response = await this.client.post<OutlineCollection>("collections.info", { id });
+    this.rememberPolicies(response.policies);
+    this.extraCollections.set(response.data.id, response.data);
+    return response.data;
   }
 
   /**
@@ -87,7 +123,8 @@ export class Workspace {
 
   /** Runs `task` when fewer than TREE_CONCURRENCY tree calls are running. */
   private async limited<T>(task: () => Promise<T>): Promise<T> {
-    if (this.treeCallsRunning >= TREE_CONCURRENCY) {
+    // "while": between the wake-up and this line, another call can take the free place.
+    while (this.treeCallsRunning >= TREE_CONCURRENCY) {
       await new Promise<void>((resolve) => this.treeQueue.push(resolve));
     }
     this.treeCallsRunning += 1;
@@ -165,11 +202,12 @@ export class Workspace {
       return undefined;
     }
     const inTree = document.publishedAt !== null && !document.archivedAt && !document.deletedAt;
+    const name = displayTitle(collection.name);
     if (!inTree || document.parentDocumentId === null) {
-      return collection.name;
+      return name;
     }
     const location = await this.locate(document).catch(() => undefined);
-    return [collection.name, ...(location?.ancestors ?? [])].join(" › ");
+    return [name, ...(location?.ancestors ?? []).map(displayTitle)].join(" › ");
   }
 }
 

@@ -7,9 +7,16 @@ export interface Pagination {
   nextPath?: string;
 }
 
+/** What the user may do with one object of a response. A value is true, false, or a list of the memberships that grant it. */
+export interface Policy {
+  id: string;
+  abilities: Record<string, boolean | string[]>;
+}
+
 export interface OutlineResponse<T> {
   data: T;
   pagination?: Pagination;
+  policies?: Policy[];
 }
 
 /** An error response from the Outline API. */

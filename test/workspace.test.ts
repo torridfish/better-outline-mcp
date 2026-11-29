@@ -25,15 +25,86 @@ describe("Workspace", () => {
     ["[D2vpoD4pxc]", "music"],
     ["https://outline.example.com/collection/music-D2vpoD4pxc", "music"],
     [ids.school, "school"],
-  ])("resolves the collection reference %s from the list", async (reference, name) => {
+  ])("resolves the collection reference %s from the list when the list is loaded", async (reference, name) => {
     const { outline, workspace } = setup();
+    await workspace.collections();
     expect((await workspace.resolveCollection(reference)).name).toBe(name);
     expect(paths(outline)).toEqual(["/api/collections.list"]);
+  });
+
+  it("resolves one collection with one call when the list is not loaded", async () => {
+    const { outline, workspace } = setup();
+    expect((await workspace.resolveCollection("D2vpoD4pxc")).name).toBe("music");
+    expect((await workspace.resolveCollection(ids.music)).name).toBe("music");
+    expect(paths(outline)).toEqual(["/api/collections.info"]);
+  });
+
+  it("reads all pages of the collection list and stops at the total", async () => {
+    const many = Array.from({ length: 150 }, (_, i) => ({ id: `c-${i}`, url: "", urlId: `u${i}`, name: `c${i}` }));
+    const { outline, workspace } = setup({
+      "/api/collections.list": (body: { limit: number; offset: number }) =>
+        jsonResponse(200, { data: many.slice(body.offset, body.offset + body.limit), pagination: { total: 150 } }),
+    });
+    expect(await workspace.collections()).toHaveLength(150);
+    expect(outline.calls.map((call) => call.body)).toEqual([{ limit: 100, offset: 0 }, { limit: 100, offset: 100 }]);
+  });
+
+  it("reports whether the user can create documents, from the policies of the list and of collections.info", async () => {
+    const policies = [
+      { id: ids.music, abilities: { createDocument: ["m1"] } },
+      { id: ids.school, abilities: { createDocument: [] } },
+    ];
+    const { workspace } = setup({
+      "/api/collections.list": () => jsonResponse(200, { data: collections, policies }),
+      "/api/collections.info": () => jsonResponse(200, { data: { id: ids.gcg, url: "", urlId: "ArchivedCol1", name: "old" }, policies: [{ id: ids.gcg, abilities: { createDocument: false } }] }),
+    });
+    expect(workspace.canCreateDocument(ids.music)).toBeUndefined();
+    await workspace.collections();
+    expect(workspace.canCreateDocument(ids.music)).toBe(true);
+    expect(workspace.canCreateDocument(ids.school)).toBe(false);
+    await workspace.resolveCollection("ArchivedCol1");
+    expect(workspace.canCreateDocument(ids.gcg)).toBe(false);
+    expect(workspace.canCreateDocument("unknown")).toBeUndefined();
+  });
+
+  it("shows untitled and multi-line names on one line in a breadcrumb", async () => {
+    const tree = [{ id: "p", url: "", title: "", children: [{ id: "c", url: "", title: "child", children: [{ id: "g", url: "", title: "leaf", children: [] }] }] }];
+    const { workspace } = setup({
+      "/api/collections.list": () => [{ id: ids.music, url: "", urlId: "D2vpoD4pxc", name: "mu\nsic" }],
+      "/api/collections.documents": () => tree,
+    });
+    expect(await workspace.breadcrumb({ id: "g", collectionId: ids.music, parentDocumentId: "c", publishedAt: "2026-01-01T00:00:00Z", archivedAt: null, deletedAt: null })).toBe(
+      "mu sic › (untitled) › child",
+    );
+  });
+
+  it("never runs more than 4 tree calls when new calls arrive while others finish", async () => {
+    let running = 0;
+    let peak = 0;
+    const { workspace } = setup({
+      "/api/collections.documents": async () => {
+        running += 1;
+        peak = Math.max(peak, running);
+        await new Promise((resolve) => setTimeout(resolve, Math.random() * 4));
+        running -= 1;
+        return [];
+      },
+    });
+    const pending: Promise<unknown>[] = [];
+    for (let i = 0; i < 40; i++) {
+      pending.push(workspace.tree(`collection-${i}`));
+      if (i % 3 === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
+    }
+    await Promise.all(pending);
+    expect(peak).toBeLessThanOrEqual(4);
   });
 
   it("asks collections.info for a collection that is not in the list", async () => {
     const archived = { id: ids.gcg, url: "/collection/old-ArchivedCol1", urlId: "ArchivedCol1", name: "old" };
     const { outline, workspace } = setup({ ...workspaceRoutes, "/api/collections.info": () => archived });
+    await workspace.collections();
     expect(await workspace.resolveCollection("ArchivedCol1")).toEqual(archived);
     expect(outline.calls.at(-1)!.body).toEqual({ id: "ArchivedCol1" });
   });

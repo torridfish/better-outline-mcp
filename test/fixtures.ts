@@ -13,9 +13,12 @@ export const ids = {
 };
 
 export const collections: OutlineCollection[] = [
-  { id: ids.music, url: "/collection/music-D2vpoD4pxc", urlId: "D2vpoD4pxc", name: "music" },
-  { id: ids.school, url: "/collection/school-Sch00lAbcd", urlId: "Sch00lAbcd", name: "school" },
+  { id: ids.music, url: "/collection/music-D2vpoD4pxc", urlId: "D2vpoD4pxc", name: "music", permission: "read", ownerId: null },
+  { id: ids.school, url: "/collection/school-Sch00lAbcd", urlId: "Sch00lAbcd", name: "school", permission: "read", ownerId: null },
 ];
+
+/** Policies as Outline returns them: the user may create documents in both collections. */
+export const collectionPolicies = collections.map((collection) => ({ id: collection.id, abilities: { read: true, createDocument: ["membership-1"] as boolean | string[] } }));
 
 export const musicTree: NavigationNode[] = [
   {
@@ -58,6 +61,12 @@ export function document(overrides: Partial<OutlineDocument> = {}): OutlineDocum
 
 /** Routes for the collection list and the tree of the music collection. */
 export const workspaceRoutes = {
-  "/api/collections.list": () => collections,
+  "/api/collections.list": () => new Response(JSON.stringify({ data: collections, policies: collectionPolicies, pagination: { limit: 100, offset: 0, total: collections.length } }), { status: 200 }),
+  "/api/collections.info": (body: { id: string }) => {
+    const found = collections.find((collection) => collection.id === body.id || collection.urlId === body.id);
+    return found
+      ? new Response(JSON.stringify({ data: found, policies: collectionPolicies.filter((policy) => policy.id === found.id) }), { status: 200 })
+      : new Response(JSON.stringify({ ok: false, error: "not_found", message: "Collection not found" }), { status: 404 });
+  },
   "/api/collections.documents": (body: { id: string }) => (body.id === ids.music ? musicTree : []),
 };

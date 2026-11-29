@@ -44,9 +44,11 @@ export interface OutlineCollection {
   description?: string | null;
   icon?: string | null;
   color?: string | null;
+  /** The default access of workspace members: "read", "read_write", or null for a private collection. */
   permission?: string | null;
   archivedAt?: string | null;
-  isPersonal?: boolean;
+  /** The user that owns a personal collection. Null for a shared collection. */
+  ownerId?: string | null;
 }
 
 /** One node of the published document tree of a collection (`collections.documents`). */
