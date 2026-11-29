@@ -9,7 +9,7 @@ const inputSchema = z.object({
   collection: z.string().describe("The collection: its id in [brackets] or its URL."),
   action: z
     .enum(["archive", "delete"])
-    .describe('"archive": archive the collection with its documents; it can be restored. "delete": remove the collection and move its documents to the trash.'),
+    .describe('"archive": archive the collection with its documents; it can be restored. "delete": remove the collection and move its documents that are not archived to the trash.'),
   dry_run: z.boolean().optional().describe("Default true: only count what would be affected. Set false to do it, after the user agreed."),
   reason: z.string().max(500).optional().describe("A short reason that Outline shows with the archived or deleted collection."),
 });
@@ -48,15 +48,22 @@ async function run(input: Input, context: ToolContext): Promise<string> {
     throw new ToolInputError(`${name} is already archived.`);
   }
   const found = await counts(collection, context);
-  const parts = [plural(found.published, "published document"), found.drafts === undefined ? "" : plural(found.drafts, "draft"), found.archived === undefined ? "" : `${found.archived} archived`].filter(Boolean);
-  const affected = `It holds ${parts.join(", ")}.`;
+  const parts = [
+    plural(found.published, "published document"),
+    found.drafts === undefined ? "an unknown number of your drafts (the count failed)" : found.drafts === 1 ? "1 of your drafts" : `${found.drafts} of your drafts`,
+    found.archived === undefined ? "an unknown number of archived documents (the count failed)" : `${found.archived} archived`,
+  ];
+  // documents.list shows only the caller's own drafts, but archive and delete also affect the drafts of other users.
+  const affected = `It holds ${parts.join(", ")}. Drafts of other users are not counted, because only their authors can see them, but they are affected too.`;
+  const failed = found.drafts === undefined || found.archived === undefined;
 
   if (input.dry_run ?? true) {
     const effect =
       input.action === "archive"
-        ? "Archiving archives these documents with it; restoring the collection restores them."
+        ? "Archiving archives these documents with it; restoring the collection restores them. Documents that were already archived stay archived after the restore."
         : "Deleting removes the collection and moves its documents that are not archived to the trash; each can be restored into another collection with organize_document (restore, with collection). Archived documents stay archived. Outline refuses to delete the last collection.";
-    return [`Dry run for ${name}: nothing was changed.`, affected, effect, "Ask the user to confirm, then call again with dry_run false."].join("\n");
+    const next = failed ? "Run the dry run again to get all counts before you ask the user to confirm." : "Ask the user to confirm, then call again with dry_run false.";
+    return [`Dry run for ${name}: nothing was changed.`, affected, effect, next].join("\n");
   }
   const reason = input.reason?.trim() ? { reason: input.reason.trim() } : {};
   await context.client.post(input.action === "archive" ? "collections.archive" : "collections.delete", { id: collection.id, ...reason });

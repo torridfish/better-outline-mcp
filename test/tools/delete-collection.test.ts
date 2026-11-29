@@ -35,9 +35,21 @@ describe("delete_collection", () => {
   it("only counts by default, and asks for the user's agreement", async () => {
     const { calls, result } = run({ action: "delete" });
     const text = (await result).text;
-    expect(text).toMatch(/^Dry run for \[D2vpoD4pxc\] music: nothing was changed\.\nIt holds 3 published documents, 2 drafts, 4 archived\.\nDeleting removes the collection/);
+    expect(text).toMatch(/^Dry run for \[D2vpoD4pxc\] music: nothing was changed\.\nIt holds 3 published documents, 2 of your drafts, 4 archived\. Drafts of other users are not counted, because only their authors can see them, but they are affected too\.\nDeleting removes the collection/);
     expect(text.split("\n").at(-1)).toBe("Ask the user to confirm, then call again with dry_run false.");
     expect(calls).toHaveLength(0);
+  });
+
+  it("says that already archived documents stay archived after a restore", async () => {
+    const text = (await run({ action: "archive" }).result).text;
+    expect(text).toContain("Documents that were already archived stay archived after the restore.");
+  });
+
+  it("shows a failed count as unknown and asks for another dry run instead of the user's agreement", async () => {
+    const { result } = run({ action: "delete" }, { "/api/documents.list": () => jsonResponse(500, { error: "internal", message: "boom" }) });
+    const text = (await result).text;
+    expect(text).toContain("an unknown number of your drafts (the count failed), an unknown number of archived documents (the count failed)");
+    expect(text.split("\n").at(-1)).toBe("Run the dry run again to get all counts before you ask the user to confirm.");
   });
 
   it("counts drafts and archived documents of the collection with filters", async () => {

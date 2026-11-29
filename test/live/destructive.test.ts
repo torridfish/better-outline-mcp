@@ -31,7 +31,9 @@ describe.skipIf(!liveEnabled)("archive_or_trash_document and delete_collection a
 
   it("counts a real collection in a dry run and changes nothing", async () => {
     const list = (await liveTool("browse_collections")).text;
-    const id = /^\[([A-Za-z0-9]+)\] (?!.*\| personal)/m.exec(list)![1]!;
+    const match = /^\[([A-Za-z0-9]+)\] (?!.*\| personal)/m.exec(list);
+    expect(match, "this test needs a collection that is not personal").not.toBeNull();
+    const id = match![1]!;
     const result = await liveTool("delete_collection", { collection: id, action: "delete" });
     expect(result.text).toMatch(/^Dry run for \[\w+\] .*: nothing was changed\.\nIt holds \d+ published documents?/);
     // Still there.
