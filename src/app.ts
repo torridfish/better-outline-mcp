@@ -14,6 +14,7 @@ export interface App {
   close: () => Promise<void>;
 }
 
+/** Headers that a proxy must not forward (RFC 9110 section 7.6.1), plus headers that fetch sets itself. */
 const HOP_BY_HOP = new Set([
   "connection",
   "keep-alive",
@@ -28,6 +29,11 @@ const HOP_BY_HOP = new Set([
   "content-length",
 ]);
 
+/** Request headers that the legacy proxy never forwards: the MCP endpoint of Outline uses bearer tokens only. */
+const NOT_FORWARDED = new Set(["cookie", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "forwarded", "x-real-ip"]);
+
+class BodyTooLargeError extends Error {}
+
 function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -37,6 +43,50 @@ function json(status: number, body: unknown, headers: Record<string, string> = {
 
 function rpcError(status: number, message: string, headers: Record<string, string> = {}): Response {
   return json(status, { jsonrpc: "2.0", error: { code: -32000, message }, id: null }, headers);
+}
+
+/** The header names that a Connection header nominates as hop-by-hop. */
+function connectionTokens(headers: Headers): Set<string> {
+  return new Set(
+    (headers.get("connection") ?? "")
+      .split(",")
+      .map((token) => token.trim().toLowerCase())
+      .filter(Boolean),
+  );
+}
+
+/** Reads a request body, and stops when it is larger than `maxBytes`. */
+async function readLimited(request: Request, maxBytes: number): Promise<Uint8Array<ArrayBuffer> | undefined> {
+  if (!request.body) {
+    return undefined;
+  }
+  const declared = Number(request.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await request.body.cancel();
+    throw new BodyTooLargeError();
+  }
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = request.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel();
+      throw new BodyTooLargeError();
+    }
+    chunks.push(value);
+  }
+  const body = new Uint8Array(size);
+  let position = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, position);
+    position += chunk.byteLength;
+  }
+  return body;
 }
 
 /**
@@ -55,19 +105,26 @@ export function createApp(config: Config, options: AppOptions = {}): App {
   const authenticator = new Authenticator(config, { fetch: fetchImpl });
 
   const handler: McpHttpHandler = createMcpHandler(
-    ({ authInfo }) => {
+    ({ authInfo, requestInfo }) => {
       const user = authInfo?.extra?.user as AuthUser | undefined;
       if (!authInfo || !user) {
         throw new Error("MCP request is missing auth info");
       }
+      const token = authInfo.token;
       return createMcpServer({
-        client: new OutlineClient(config, authInfo.token, { fetch: fetchImpl }),
+        client: new OutlineClient(config, token, {
+          fetch: fetchImpl,
+          signal: requestInfo?.signal,
+          // The next request with this token is checked again, and gets a 401 that starts a token refresh.
+          onUnauthorized: () => authenticator.invalidate(token),
+        }),
         user,
         publicUrl: config.publicUrl,
       });
     },
     {
       responseMode: "json",
+      maxRequestBodySize: config.maxBodyBytes,
       onerror: (error) => {
         if (!error.message.includes("Unsupported protocol version")) {
           console.warn("MCP transport error:", error.message);
@@ -84,32 +141,49 @@ export function createApp(config: Config, options: AppOptions = {}): App {
     bearer_methods_supported: ["header"],
   });
 
-  async function serveMcp(request: Request): Promise<Response> {
-    const challenge = { "www-authenticate": bearerChallenge(config, config.mcpPath) };
-
-    // A browser sends Origin. Only the Outline web app itself may call this endpoint from a browser.
+  /**
+   * A browser sends Origin. Only the Outline web app itself may call the MCP paths from a browser.
+   * @returns a 403 response for another origin, or undefined when the request may continue.
+   */
+  function rejectOrigin(request: Request): Response | undefined {
     const origin = request.headers.get("origin");
-    if (origin && origin !== config.publicUrl) {
-      return rpcError(403, `Invalid Origin: ${origin}`);
+    return origin && origin !== config.publicUrl ? rpcError(403, `Invalid Origin: ${origin}`) : undefined;
+  }
+
+  async function serveMcp(request: Request): Promise<Response> {
+    const rejected = rejectOrigin(request);
+    if (rejected) {
+      return rejected;
     }
     if (request.method !== "POST") {
       return json(405, { error: "Method not allowed. Use POST for MCP requests." }, { allow: "POST" });
     }
     const token = bearerToken(request);
     if (!token) {
-      return json(401, { ok: false, error: "authentication_required", status: 401, message: "Authentication required" }, challenge);
+      return json(
+        401,
+        { ok: false, error: "authentication_required", status: 401, message: "Authentication required" },
+        { "www-authenticate": bearerChallenge(config, config.mcpPath) },
+      );
     }
 
     let user: AuthUser | undefined;
     try {
       user = await authenticator.authenticate(token);
     } catch (error) {
-      const status = error instanceof OutlineApiError && error.status === 429 ? 429 : 502;
       console.error("Token check failed:", error instanceof Error ? error.message : error);
-      return rpcError(status, "Outline could not check the access token. Try again later.");
+      if (error instanceof OutlineApiError && error.status === 429) {
+        const headers: Record<string, string> = error.retryAfterSeconds === undefined ? {} : { "retry-after": String(error.retryAfterSeconds) };
+        return rpcError(429, "Outline rate limit reached while checking the access token. Try again later.", headers);
+      }
+      return rpcError(502, "Outline could not check the access token. Try again later.");
     }
     if (!user) {
-      return json(401, { ok: false, error: "authentication_required", status: 401, message: "Invalid or expired access token" }, challenge);
+      return json(
+        401,
+        { ok: false, error: "authentication_required", status: 401, message: "Invalid or expired access token" },
+        { "www-authenticate": bearerChallenge(config, config.mcpPath, "invalid_token") },
+      );
     }
 
     try {
@@ -123,39 +197,57 @@ export function createApp(config: Config, options: AppOptions = {}): App {
   }
 
   async function proxyLegacy(request: Request, url: URL): Promise<Response> {
+    const rejected = rejectOrigin(request);
+    if (rejected) {
+      return rejected;
+    }
+
+    const nominated = connectionTokens(request.headers);
     const headers: Record<string, string> = {};
     request.headers.forEach((value, key) => {
-      if (!HOP_BY_HOP.has(key.toLowerCase())) {
+      const name = key.toLowerCase();
+      if (!HOP_BY_HOP.has(name) && !NOT_FORWARDED.has(name) && !nominated.has(name)) {
         headers[key] = value;
       }
     });
     Object.assign(headers, OutlineClient.forwardingHeaders(config));
 
-    const hasBody = request.method !== "GET" && request.method !== "HEAD";
+    let body: Uint8Array<ArrayBuffer> | undefined;
+    try {
+      body = request.method === "GET" || request.method === "HEAD" ? undefined : await readLimited(request, config.maxBodyBytes);
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) {
+        return rpcError(413, "Request body is too large", { connection: "close" });
+      }
+      throw error;
+    }
+
     let upstream: Response;
     try {
       upstream = await fetchImpl(`${config.internalUrl}/mcp${url.search}`, {
         method: request.method,
         headers,
-        body: hasBody ? await request.arrayBuffer() : undefined,
+        body,
         redirect: "manual",
+        signal: request.signal,
       });
     } catch (error) {
       console.error("Legacy MCP proxy failed:", error instanceof Error ? error.message : error);
       return rpcError(502, "The Outline MCP server is not reachable.");
     }
 
+    const upstreamNominated = connectionTokens(upstream.headers);
     const responseHeaders = new Headers();
     upstream.headers.forEach((value, key) => {
       const name = key.toLowerCase();
       // fetch already decoded the body, so the original encoding and length do not apply.
-      if (HOP_BY_HOP.has(name) || name === "content-encoding") {
+      if (HOP_BY_HOP.has(name) || upstreamNominated.has(name) || name === "content-encoding") {
         return;
       }
       if (name === "www-authenticate") {
         // Outline points to the metadata for /mcp. The client connected to legacyPath, and
         // RFC 9728 requires the resource in the metadata to match the URL that the client uses.
-        value = value.replace("/.well-known/oauth-protected-resource/mcp\"", `/.well-known/oauth-protected-resource${config.legacyPath}"`);
+        value = value.replace('/.well-known/oauth-protected-resource/mcp"', `/.well-known/oauth-protected-resource${config.legacyPath}"`);
       }
       responseHeaders.append(key, value);
     });

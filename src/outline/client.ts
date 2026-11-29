@@ -20,6 +20,8 @@ export class OutlineApiError extends Error {
     /** The machine-readable error name from Outline, for example "not_found". */
     readonly code: string,
     message: string,
+    /** The value of the Retry-After header in seconds, when Outline sent one. */
+    readonly retryAfterSeconds?: number,
   ) {
     super(message);
     this.name = "OutlineApiError";
@@ -35,6 +37,29 @@ export interface OutlineClientOptions {
   /** Upper limit for one wait after HTTP 429, in milliseconds. */
   maxRetryDelayMs?: number;
   sleep?: (ms: number) => Promise<void>;
+  /** Time limit for one HTTP call, in milliseconds. */
+  timeoutMs?: number;
+  /** Aborts all calls, for example when the MCP client disconnects. */
+  signal?: AbortSignal;
+  /** Called when Outline answers 401, so that a cached token check can be removed. */
+  onUnauthorized?: () => void;
+  now?: () => number;
+}
+
+/**
+ * Reads a Retry-After header (RFC 9110 section 10.2.3): a number of seconds or an HTTP date.
+ * @returns the delay in seconds, or undefined when the header is missing or invalid.
+ */
+export function retryAfterSeconds(header: string | null, now: number = Date.now()): number | undefined {
+  if (header === null || header.trim() === "") {
+    return undefined;
+  }
+  if (/^\s*\d+\s*$/.test(header)) {
+    return Number(header);
+  }
+  // An HTTP date contains the names of the day and the month. Date.parse alone also accepts strings such as "-5".
+  const date = /[A-Za-z]{3}/.test(header) ? Date.parse(header) : Number.NaN;
+  return Number.isNaN(date) ? undefined : Math.max(0, Math.ceil((date - now) / 1000));
 }
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -48,6 +73,10 @@ export class OutlineClient {
   private readonly maxRetries: number;
   private readonly maxRetryDelayMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
+  private readonly timeoutMs: number;
+  private readonly signal?: AbortSignal;
+  private readonly onUnauthorized?: () => void;
+  private readonly now: () => number;
 
   constructor(
     private readonly config: Pick<Config, "publicUrl" | "internalUrl">,
@@ -58,6 +87,10 @@ export class OutlineClient {
     this.maxRetries = options.maxRetries ?? 2;
     this.maxRetryDelayMs = options.maxRetryDelayMs ?? 10_000;
     this.sleep = options.sleep ?? defaultSleep;
+    this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.signal = options.signal;
+    this.onUnauthorized = options.onUnauthorized;
+    this.now = options.now ?? Date.now;
   }
 
   /** Headers that make Outline treat an internal HTTP call as a call to its public HTTPS origin. */
@@ -85,11 +118,12 @@ export class OutlineClient {
         },
         body: JSON.stringify(body),
         redirect: "manual",
+        signal: this.signal ? AbortSignal.any([this.signal, AbortSignal.timeout(this.timeoutMs)]) : AbortSignal.timeout(this.timeoutMs),
       });
 
+      const retryAfter = retryAfterSeconds(response.headers.get("retry-after"), this.now());
       if (response.status === 429 && attempt < this.maxRetries) {
-        const retryAfter = Number(response.headers.get("retry-after"));
-        const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 1000 * 2 ** attempt;
+        const waitMs = retryAfter !== undefined ? retryAfter * 1000 : 1000 * 2 ** attempt;
         if (waitMs <= this.maxRetryDelayMs) {
           await response.body?.cancel();
           await this.sleep(waitMs);
@@ -109,7 +143,10 @@ export class OutlineClient {
         const payload = (json ?? {}) as { error?: unknown; message?: unknown };
         const code = typeof payload.error === "string" ? payload.error : `http_${response.status}`;
         const message = typeof payload.message === "string" ? payload.message : `Outline returned HTTP ${response.status}`;
-        throw new OutlineApiError(endpoint, response.status, code, message);
+        if (response.status === 401) {
+          this.onUnauthorized?.();
+        }
+        throw new OutlineApiError(endpoint, response.status, code, message, retryAfter);
       }
       if (json === undefined || typeof json !== "object" || json === null) {
         throw new OutlineApiError(endpoint, response.status, "invalid_response", "Outline returned a response that is not JSON");
@@ -121,11 +158,13 @@ export class OutlineClient {
   /** Reads all pages of a list endpoint, up to `max` items. */
   async list<T>(endpoint: string, body: Record<string, unknown> = {}, max = 1000): Promise<T[]> {
     const items: T[] = [];
-    const limit = 100;
-    for (let offset = 0; items.length < max; offset += limit) {
+    while (items.length < max) {
+      const limit = Math.min(100, max - items.length);
+      const offset = items.length;
       const page = await this.post<T[]>(endpoint, { ...body, limit, offset });
       items.push(...page.data);
-      if (page.data.length < limit) {
+      const total = page.pagination?.total;
+      if (page.data.length < limit || (total !== undefined && items.length >= total)) {
         break;
       }
     }

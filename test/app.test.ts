@@ -22,7 +22,7 @@ describe("MCP endpoint", () => {
     const outline = fakeOutline({ "/api/auth.info": () => jsonResponse(401, { error: "authentication_required", message: "no" }) });
     const response = await createApp(testConfig, { fetch: outline.fetch }).fetch(mcpRequest("initialize", initializeParams, { token: "expired" }));
     expect(response.status).toBe(401);
-    expect(response.headers.get("www-authenticate")).toBe(challenge);
+    expect(response.headers.get("www-authenticate")).toBe(`${challenge}, error="invalid_token"`);
   });
 
   it("answers 502 without a challenge when Outline cannot check the token", async () => {
@@ -35,9 +35,51 @@ describe("MCP endpoint", () => {
 
   it("passes on a 429 from the token check", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
-    const outline = fakeOutline({ "/api/auth.info": () => jsonResponse(429, { error: "rate_limit_exceeded", message: "slow" }) });
+    const outline = fakeOutline({ "/api/auth.info": () => jsonResponse(429, { error: "rate_limit_exceeded", message: "slow" }, { "retry-after": "7" }) });
     const response = await createApp(testConfig, { fetch: outline.fetch }).fetch(mcpRequest("initialize", initializeParams, { token: "tok" }));
     expect(response.status).toBe(429);
+    expect(response.headers.get("retry-after")).toBe("7");
+  });
+
+  it.each(["https://evil.example", "null"])("rejects Origin %s on the legacy path too", async (origin) => {
+    const outline = fakeOutline({});
+    const response = await createApp(testConfig, { fetch: outline.fetch }).fetch(mcpRequest("tools/list", {}, { token: "tok", path: "/mcp0", headers: { origin } }));
+    expect(response.status).toBe(403);
+    expect(outline.calls).toHaveLength(0);
+  });
+
+  it("rejects Origin null", async () => {
+    const outline = fakeOutline({});
+    const response = await createApp(testConfig, { fetch: outline.fetch }).fetch(mcpRequest("initialize", initializeParams, { token: "tok", headers: { origin: "null" } }));
+    expect(response.status).toBe(403);
+    expect(outline.calls).toHaveLength(0);
+  });
+
+  it("rejects a body that is not JSON with 415", async () => {
+    const outline = fakeOutline({ "/api/auth.info": () => authInfo });
+    const response = await createApp(testConfig, { fetch: outline.fetch }).fetch(
+      new Request("https://outline.example.com/mcp", { method: "POST", headers: { authorization: "Bearer tok", "content-type": "text/plain" }, body: "hello" }),
+    );
+    expect(response.status).toBe(415);
+  });
+
+  it("rejects a body over the size limit with 413", async () => {
+    const outline = fakeOutline({ "/api/auth.info": () => authInfo });
+    const app = createApp({ ...testConfig, maxBodyBytes: 1024 }, { fetch: outline.fetch });
+    const big = mcpRequest("tools/call", { name: "x", arguments: { text: "a".repeat(5000) } }, { token: "tok" });
+    expect((await app.fetch(big)).status).toBe(413);
+  });
+
+  it("reuses one token check for requests within the cache time", async () => {
+    let authCalls = 0;
+    const outline = fakeOutline({
+      "/api/auth.info": () => (++authCalls === 1 ? authInfo : jsonResponse(401, { error: "authentication_required", message: "expired" })),
+    });
+    const app = createApp(testConfig, { fetch: outline.fetch });
+    expect((await app.fetch(mcpRequest("tools/list", {}, { token: "tok" }))).status).toBe(200);
+    // Within the cache time, the same token is accepted without a new check.
+    expect((await app.fetch(mcpRequest("tools/list", {}, { token: "tok" }))).status).toBe(200);
+    expect(authCalls).toBe(1);
   });
 
   it("rejects a browser request from another origin before any Outline call", async () => {
@@ -117,14 +159,32 @@ describe("legacy proxy", () => {
       "/mcp": () => jsonResponse(200, { jsonrpc: "2.0", id: 1, result: { ok: true } }, { "x-upstream": "1" }),
     });
     const app = createApp(testConfig, { fetch: outline.fetch });
-    const response = await app.fetch(mcpRequest("tools/list", {}, { token: "tok", path: "/mcp0", headers: { "mcp-protocol-version": "2025-06-18" } }));
+    const response = await app.fetch(
+      mcpRequest("tools/list", {}, {
+        token: "tok",
+        path: "/mcp0?x=1&y=2",
+        headers: {
+          "mcp-protocol-version": "2025-06-18",
+          host: "evil.example",
+          connection: "keep-alive, x-secret-hop",
+          "x-secret-hop": "1",
+          cookie: "accessToken=session",
+          "x-forwarded-host": "evil.example",
+          "x-forwarded-for": "10.0.0.1",
+        },
+      }),
+    );
 
     expect(response.status).toBe(200);
     expect(response.headers.get("x-upstream")).toBe("1");
     expect(await response.json()).toEqual({ jsonrpc: "2.0", id: 1, result: { ok: true } });
 
     const call = outline.calls[0]!;
-    expect(call.url).toBe("http://outline:3000/mcp");
+    expect(call.url).toBe("http://outline:3000/mcp?x=1&y=2");
+    expect(call.redirect).toBe("manual");
+    for (const name of ["connection", "x-secret-hop", "cookie", "x-forwarded-for"]) {
+      expect(call.headers).not.toHaveProperty(name);
+    }
     expect(call.method).toBe("POST");
     expect(call.headers.authorization).toBe("Bearer tok");
     expect(call.headers["mcp-protocol-version"]).toBe("2025-06-18");
@@ -145,6 +205,35 @@ describe("legacy proxy", () => {
     expect(response.headers.get("www-authenticate")).toBe(
       'Bearer resource_metadata="https://outline.example.com/.well-known/oauth-protected-resource/mcp0", scope="read write"',
     );
+  });
+
+  it("removes hop-by-hop headers from the upstream response", async () => {
+    const outline = fakeOutline({
+      "/mcp": () => jsonResponse(200, { ok: 1 }, { connection: "x-internal", "x-internal": "1", "keep-alive": "timeout=5", "x-kept": "1" }),
+    });
+    const response = await createApp(testConfig, { fetch: outline.fetch }).fetch(mcpRequest("tools/list", {}, { token: "tok", path: "/mcp0" }));
+    expect(response.headers.get("x-kept")).toBe("1");
+    for (const name of ["connection", "x-internal", "keep-alive"]) {
+      expect(response.headers.get(name)).toBeNull();
+    }
+  });
+
+  it("rejects a body over the size limit with 413 and does not call Outline", async () => {
+    const outline = fakeOutline({});
+    const app = createApp({ ...testConfig, maxBodyBytes: 1024 }, { fetch: outline.fetch });
+    const response = await app.fetch(mcpRequest("tools/call", { text: "a".repeat(5000) }, { token: "tok", path: "/mcp0" }));
+    expect(response.status).toBe(413);
+    expect(outline.calls).toHaveLength(0);
+  });
+
+  it("passes the abort signal of the request to the upstream call", async () => {
+    const outline = fakeOutline({ "/mcp": () => jsonResponse(200, { ok: 1 }) });
+    const controller = new AbortController();
+    const request = new Request("https://outline.example.com/mcp0", { method: "POST", body: "{}", signal: controller.signal });
+    await createApp(testConfig, { fetch: outline.fetch }).fetch(request);
+    expect(outline.calls[0]!.signal?.aborted).toBe(false);
+    controller.abort();
+    expect(outline.calls[0]!.signal?.aborted).toBe(true);
   });
 
   it("forwards GET without a body", async () => {

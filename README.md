@@ -19,6 +19,7 @@ Status: work in progress. The HTTP layer and the authentication are complete. Th
 | `MCP_PATH` | no | `/mcp` | Path of this server |
 | `LEGACY_MCP_PATH` | no | `/mcp0` | Path that proxies to the built-in Outline MCP server. An empty value disables the proxy |
 | `PORT` | no | `8787` | Listen port |
+| `MAX_BODY_BYTES` | no | `16777216` | Largest request body that the server reads |
 
 ## Development
 

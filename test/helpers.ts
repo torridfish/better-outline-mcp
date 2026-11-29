@@ -7,6 +7,7 @@ export const testConfig: Config = {
   mcpPath: "/mcp",
   legacyPath: "/mcp0",
   port: 8787,
+  maxBodyBytes: 1024 * 1024,
 };
 
 export interface RecordedCall {
@@ -14,6 +15,8 @@ export interface RecordedCall {
   method: string;
   headers: Record<string, string>;
   body: unknown;
+  redirect?: string;
+  signal?: AbortSignal | null;
 }
 
 export type Route = (body: any, call: RecordedCall) => Response | unknown | Promise<Response | unknown>;
@@ -42,10 +45,10 @@ export function fakeOutline(routes: Record<string, Route>): { fetch: FetchLike; 
       } catch {
         body = init.body;
       }
-    } else if (init.body instanceof ArrayBuffer) {
+    } else if (init.body instanceof ArrayBuffer || init.body instanceof Uint8Array) {
       body = new TextDecoder().decode(init.body);
     }
-    const call: RecordedCall = { url: input, method: init.method ?? "GET", headers, body };
+    const call: RecordedCall = { url: input, method: init.method ?? "GET", headers, body, redirect: init.redirect, signal: init.signal };
     calls.push(call);
     const route = routes[url.pathname];
     if (!route) {

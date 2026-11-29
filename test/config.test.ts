@@ -9,6 +9,7 @@ describe("loadConfig", () => {
       mcpPath: "/mcp",
       legacyPath: "/mcp0",
       port: 8787,
+      maxBodyBytes: 16 * 1024 * 1024,
     });
   });
 
@@ -20,6 +21,7 @@ describe("loadConfig", () => {
         MCP_PATH: "/mcp2",
         LEGACY_MCP_PATH: "",
         PORT: "9000",
+        MAX_BODY_BYTES: "2048",
       }),
     ).toEqual({
       publicUrl: "https://outline.example.com",
@@ -27,6 +29,7 @@ describe("loadConfig", () => {
       mcpPath: "/mcp2",
       legacyPath: "",
       port: 9000,
+      maxBodyBytes: 2048,
     });
   });
 
@@ -40,6 +43,13 @@ describe("loadConfig", () => {
     [{ OUTLINE_PUBLIC_URL: "https://o.example", MCP_PATH: "/x", LEGACY_MCP_PATH: "/x" }, /must be different/],
     [{ OUTLINE_PUBLIC_URL: "https://o.example", PORT: "0" }, /PORT must be an integer/],
     [{ OUTLINE_PUBLIC_URL: "https://o.example", PORT: "abc" }, /PORT must be an integer/],
+    [{ OUTLINE_PUBLIC_URL: "https://o.example", PORT: "65536" }, /PORT must be an integer/],
+    [{ OUTLINE_PUBLIC_URL: "https://o.example", OUTLINE_INTERNAL_URL: "outline:3000/x" }, /OUTLINE_INTERNAL_URL must use http or https/],
+    [{ OUTLINE_PUBLIC_URL: "https://o.example", OUTLINE_INTERNAL_URL: "not a url" }, /OUTLINE_INTERNAL_URL must be an absolute URL/],
+    [{ OUTLINE_PUBLIC_URL: "https://o.example", LEGACY_MCP_PATH: "legacy" }, /LEGACY_MCP_PATH must be one path segment/],
+    [{ OUTLINE_PUBLIC_URL: "https://o.example", MCP_PATH: "/healthz" }, /MCP_PATH must not be "\/healthz"/],
+    [{ OUTLINE_PUBLIC_URL: "https://o.example", LEGACY_MCP_PATH: "/healthz" }, /LEGACY_MCP_PATH must not be "\/healthz"/],
+    [{ OUTLINE_PUBLIC_URL: "https://o.example", MAX_BODY_BYTES: "10" }, /MAX_BODY_BYTES must be an integer of at least 1024/],
   ])("rejects %j", (env, message) => {
     expect(() => loadConfig(env)).toThrow(message);
   });

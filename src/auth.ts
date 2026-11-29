@@ -36,8 +36,10 @@ export function bearerToken(request: Request): string | undefined {
 }
 
 /** The 401 challenge that tells an MCP client where the OAuth metadata is (RFC 9728 section 5.1). */
-export function bearerChallenge(config: Pick<Config, "publicUrl">, path: string): string {
-  return `Bearer resource_metadata="${config.publicUrl}/.well-known/oauth-protected-resource${path}", scope="read write"`;
+export function bearerChallenge(config: Pick<Config, "publicUrl">, path: string, error?: "invalid_token"): string {
+  const base = `Bearer resource_metadata="${config.publicUrl}/.well-known/oauth-protected-resource${path}", scope="read write"`;
+  // RFC 6750 section 3.1: name the error only when the request carried a token.
+  return error ? `${base}, error="${error}"` : base;
 }
 
 /**
@@ -64,8 +66,17 @@ export class Authenticator {
    * @returns the user, or undefined when Outline rejects the token.
    * @throws OutlineApiError when Outline cannot answer (for example HTTP 5xx or 429).
    */
+  /** Removes the cached check of a token, for example after Outline answered 401 to a call with it. */
+  invalidate(token: string): void {
+    this.cache.delete(Authenticator.key(token));
+  }
+
+  private static key(token: string): string {
+    return createHash("sha256").update(token).digest("hex");
+  }
+
   async authenticate(token: string): Promise<AuthUser | undefined> {
-    const key = createHash("sha256").update(token).digest("hex");
+    const key = Authenticator.key(token);
     const cached = this.cache.get(key);
     if (cached && cached.expiresAt > this.now()) {
       return cached.user;
@@ -82,6 +93,9 @@ export class Authenticator {
       }
       throw error;
     }
+    if (typeof info?.user?.id !== "string" || typeof info.user.name !== "string") {
+      throw new OutlineApiError("auth.info", 200, "invalid_response", "Outline returned no user for the access token");
+    }
     const user: AuthUser = {
       id: info.user.id,
       name: info.user.name,
@@ -89,7 +103,7 @@ export class Authenticator {
       teamId: info.team?.id,
       teamName: info.team?.name,
     };
-    if (this.cache.size >= this.maxEntries) {
+    if (!this.cache.has(key) && this.cache.size >= this.maxEntries) {
       const oldest = this.cache.keys().next().value;
       if (oldest !== undefined) {
         this.cache.delete(oldest);

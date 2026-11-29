@@ -24,6 +24,12 @@ describe("bearerChallenge", () => {
       'Bearer resource_metadata="https://outline.example.com/.well-known/oauth-protected-resource/mcp", scope="read write"',
     );
   });
+
+  it("names the error when the request carried a token", () => {
+    expect(bearerChallenge(testConfig, "/mcp", "invalid_token")).toBe(
+      'Bearer resource_metadata="https://outline.example.com/.well-known/oauth-protected-resource/mcp", scope="read write", error="invalid_token"',
+    );
+  });
 });
 
 describe("Authenticator", () => {
@@ -46,9 +52,27 @@ describe("Authenticator", () => {
   });
 
   it("throws when Outline cannot answer, and does not retry", async () => {
-    const outline = fakeOutline({ "/api/auth.info": () => jsonResponse(503, { error: "unavailable", message: "down" }) });
-    await expect(new Authenticator(testConfig, { fetch: outline.fetch }).authenticate("tok")).rejects.toMatchObject({ status: 503 });
+    // 429 is the only status that the client retries by default.
+    const outline = fakeOutline({ "/api/auth.info": () => jsonResponse(429, { error: "rate_limit_exceeded", message: "slow" }, { "retry-after": "1" }) });
+    await expect(new Authenticator(testConfig, { fetch: outline.fetch }).authenticate("tok")).rejects.toMatchObject({ status: 429, retryAfterSeconds: 1 });
     expect(outline.calls).toHaveLength(1);
+  });
+
+  it.each([{}, { user: {} }, { user: { id: 5, name: "x" } }, null])("throws when the answer has no user: %j", async (data) => {
+    const outline = fakeOutline({ "/api/auth.info": () => jsonResponse(200, { data }) });
+    await expect(new Authenticator(testConfig, { fetch: outline.fetch }).authenticate("tok")).rejects.toMatchObject({ code: "invalid_response" });
+  });
+
+  it("checks an invalidated token again", async () => {
+    const outline = fakeOutline({ "/api/auth.info": () => authInfo });
+    const auth = new Authenticator(testConfig, { fetch: outline.fetch });
+    await auth.authenticate("a");
+    await auth.authenticate("b");
+    auth.invalidate("a");
+    await auth.authenticate("b");
+    expect(outline.calls).toHaveLength(2);
+    await auth.authenticate("a");
+    expect(outline.calls).toHaveLength(3);
   });
 
   it("caches a success per token until the TTL passes", async () => {

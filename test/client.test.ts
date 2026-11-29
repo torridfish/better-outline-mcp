@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { OutlineApiError, OutlineClient } from "../src/outline/client.js";
+import { OutlineApiError, OutlineClient, retryAfterSeconds } from "../src/outline/client.js";
 import { fakeOutline, jsonResponse, testConfig } from "./helpers.js";
 
 describe("OutlineClient.post", () => {
@@ -62,6 +62,7 @@ describe("OutlineClient.post", () => {
     const error = await new OutlineClient(testConfig, "tok", { fetch: outline.fetch }).post("x").catch((e) => e);
     expect(error).toMatchObject({ status: 302 });
     expect(outline.calls).toHaveLength(1);
+    expect(outline.calls[0]!.redirect).toBe("manual");
   });
 
   it("waits for Retry-After and retries after HTTP 429", async () => {
@@ -95,6 +96,79 @@ describe("OutlineClient.post", () => {
   });
 });
 
+describe("OutlineClient.post options", () => {
+  it("reads Retry-After as an HTTP date", async () => {
+    let n = 0;
+    const now = Date.parse("2026-11-29T05:00:00Z");
+    const outline = fakeOutline({
+      "/api/x": () => (++n < 2 ? jsonResponse(429, { error: "rate_limit_exceeded", message: "slow" }, { "retry-after": "Sun, 29 Nov 2026 05:00:03 GMT" }) : { ok: 1 }),
+    });
+    const sleep = vi.fn(async () => {});
+    await new OutlineClient(testConfig, "tok", { fetch: outline.fetch, sleep, now: () => now }).post("x");
+    expect(sleep.mock.calls).toEqual([[3000]]);
+  });
+
+  it("does not retry when the Retry-After date is later than the limit", async () => {
+    const now = Date.parse("2026-11-29T05:00:00Z");
+    const outline = fakeOutline({
+      "/api/x": () => jsonResponse(429, { error: "rate_limit_exceeded", message: "slow" }, { "retry-after": "Sun, 29 Nov 2026 05:10:00 GMT" }),
+    });
+    const sleep = vi.fn(async () => {});
+    const error = await new OutlineClient(testConfig, "tok", { fetch: outline.fetch, sleep, now: () => now }).post("x").catch((e) => e);
+    expect(error).toMatchObject({ status: 429, retryAfterSeconds: 600 });
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it("calls onUnauthorized for 401 only", async () => {
+    const onUnauthorized = vi.fn();
+    const outline = fakeOutline({
+      "/api/a": () => jsonResponse(401, { error: "authentication_required", message: "no" }),
+      "/api/b": () => jsonResponse(403, { error: "authorization_error", message: "no" }),
+    });
+    const client = new OutlineClient(testConfig, "tok", { fetch: outline.fetch, onUnauthorized });
+    await client.post("b").catch(() => {});
+    expect(onUnauthorized).not.toHaveBeenCalled();
+    await client.post("a").catch(() => {});
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts a call that is slower than the time limit", async () => {
+    const fetch = (_input: string, init: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init.signal!.addEventListener("abort", () => reject(init.signal!.reason));
+      });
+    const error = await new OutlineClient(testConfig, "tok", { fetch, timeoutMs: 20 }).post("x").catch((e) => e);
+    expect(error.name).toBe("TimeoutError");
+  });
+
+  it("aborts a call when the given signal aborts", async () => {
+    const controller = new AbortController();
+    const fetch = (_input: string, init: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init.signal!.addEventListener("abort", () => reject(init.signal!.reason));
+      });
+    const pending = new OutlineClient(testConfig, "tok", { fetch, signal: controller.signal }).post("x").catch((e) => e);
+    controller.abort(new Error("client went away"));
+    expect((await pending).message).toBe("client went away");
+  });
+});
+
+describe("retryAfterSeconds", () => {
+  const now = Date.parse("2026-11-29T05:00:00Z");
+  it.each([
+    [null, undefined],
+    ["", undefined],
+    ["5", 5],
+    [" 0 ", 0],
+    ["Sun, 29 Nov 2026 05:00:30 GMT", 30],
+    ["Sun, 29 Nov 2026 04:00:00 GMT", 0],
+    ["soon", undefined],
+    ["-5", undefined],
+  ])("reads %j", (header, expected) => {
+    expect(retryAfterSeconds(header, now)).toBe(expected);
+  });
+});
+
 describe("OutlineClient.list", () => {
   it("reads pages until a short page", async () => {
     const all = Array.from({ length: 230 }, (_, i) => i);
@@ -112,6 +186,26 @@ describe("OutlineClient.list", () => {
     const outline = fakeOutline({ "/api/users.list": (body) => Array.from({ length: body.limit }, (_, i) => body.offset + i) });
     const items = await new OutlineClient(testConfig, "tok", { fetch: outline.fetch }).list<number>("users.list", {}, 150);
     expect(items).toHaveLength(150);
+    expect(outline.calls.map((c) => c.body)).toEqual([
+      { limit: 100, offset: 0 },
+      { limit: 50, offset: 100 },
+    ]);
+  });
+
+  it("does not ask for more items than max", async () => {
+    const outline = fakeOutline({ "/api/users.list": (body) => Array.from({ length: body.limit }, (_, i) => i) });
+    await new OutlineClient(testConfig, "tok", { fetch: outline.fetch }).list<number>("users.list", {}, 10);
+    expect(outline.calls.map((c) => c.body)).toEqual([{ limit: 10, offset: 0 }]);
+  });
+
+  it("stops at the reported total without an empty last call", async () => {
+    const all = Array.from({ length: 200 }, (_, i) => i);
+    const outline = fakeOutline({
+      "/api/users.list": (body) =>
+        jsonResponse(200, { data: all.slice(body.offset, body.offset + body.limit), pagination: { limit: body.limit, offset: body.offset, total: 200 } }),
+    });
+    const items = await new OutlineClient(testConfig, "tok", { fetch: outline.fetch }).list<number>("users.list");
+    expect(items).toHaveLength(200);
     expect(outline.calls).toHaveLength(2);
   });
 });

@@ -1,8 +1,11 @@
+/** An RFC 4122 UUID, which is the form that the Outline API accepts. */
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+/** Anything with the 8-4-4-4-12 shape of a UUID, also when it is not valid (for example the nil UUID). */
+const UUID_SHAPE = /(^|-)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Outline url ids are 10 to 15 characters from [A-Za-z0-9]. */
 const URL_ID = /^[A-Za-z0-9]{10,15}$/;
-/** A slug followed by a url id, for example "gcg-study-MUGzqqut4E". */
-const SLUG_URL_ID = /^[\p{L}\p{N}%_.~-]*-([A-Za-z0-9]{10,15})$/u;
+/** A slug followed by a url id, for example "gcg-study-MUGzqqut4E". The slug can contain any character except "/". */
+const SLUG_URL_ID = /^[^/]*-([A-Za-z0-9]{10,15})$/u;
 
 export class InvalidReferenceError extends Error {
   constructor(message: string) {
@@ -18,6 +21,40 @@ export function isUuid(value: string): boolean {
 export type ReferenceKind = "document" | "collection";
 
 const URL_PREFIX: Record<ReferenceKind, string> = { document: "/doc/", collection: "/collection/" };
+
+function safeDecode(value: string): string | undefined {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Reads the id from the text that follows "/doc/" or "/collection/" in a URL, or from a bare reference.
+ * @returns a UUID (lower case), a url id, or undefined.
+ */
+function idFromSegment(segment: string): string | undefined {
+  if (UUID.test(segment)) {
+    return segment.toLowerCase();
+  }
+  // A string that ends like a UUID is never a slug with a url id: its last group would be read as the url id.
+  if (UUID_SHAPE.test(segment)) {
+    return undefined;
+  }
+  if (URL_ID.test(segment)) {
+    return segment;
+  }
+  return SLUG_URL_ID.exec(segment)?.[1];
+}
+
+/** The path segment that follows `prefix` at the start of a URL path, percent-decoded. */
+function segmentAfter(pathname: string, prefix: string): string | undefined {
+  if (!pathname.startsWith(prefix)) {
+    return undefined;
+  }
+  return safeDecode(pathname.slice(prefix.length).split("/")[0] ?? "");
+}
 
 /**
  * Converts a reference that a model wrote into an identifier that the Outline API accepts.
@@ -49,32 +86,42 @@ export function parseReference(kind: ReferenceKind, input: string): string {
     if (!pathname.startsWith(prefix)) {
       throw new InvalidReferenceError(`"${input}" is not a ${kind} URL. A ${kind} URL has the path ${prefix}<slug>-<id>.`);
     }
-    value = decodeURIComponent(pathname.slice(prefix.length).split("/")[0] ?? "");
+    const segment = segmentAfter(pathname, prefix);
+    if (segment === undefined) {
+      throw new InvalidReferenceError(`"${input}" is not a valid URL: its percent-encoding is malformed.`);
+    }
+    value = segment;
   }
 
-  if (UUID.test(value)) {
-    return value.toLowerCase();
-  }
-  if (URL_ID.test(value)) {
-    return value;
-  }
-  const slug = SLUG_URL_ID.exec(value);
-  if (slug?.[1]) {
-    return slug[1];
+  const id = idFromSegment(value);
+  if (id !== undefined) {
+    return id;
   }
   throw new InvalidReferenceError(
     `"${input}" is not a ${kind} id. Give the id that a previous tool result shows in [brackets] (10 to 15 letters and digits), a UUID, or the ${kind} URL. Titles and paths are not accepted.`,
   );
 }
 
-/** Extracts the url id from an Outline document or collection URL or path, or returns undefined. */
+/**
+ * Extracts the url id from an Outline document or collection URL or path.
+ * @returns undefined when the URL is not a document or collection URL, or when it contains a UUID and not a url id.
+ */
 export function urlIdFromUrl(url: string | null | undefined): string | undefined {
   if (!url) {
     return undefined;
   }
-  const last = url.split(/[?#]/)[0]?.split("/").filter(Boolean).pop() ?? "";
-  if (URL_ID.test(last)) {
-    return last;
+  let pathname: string;
+  try {
+    pathname = new URL(url, "http://placeholder.invalid").pathname;
+  } catch {
+    return undefined;
   }
-  return SLUG_URL_ID.exec(decodeURIComponent(last))?.[1];
+  for (const prefix of Object.values(URL_PREFIX)) {
+    const segment = segmentAfter(pathname, prefix);
+    if (segment !== undefined) {
+      const id = idFromSegment(segment);
+      return id !== undefined && !UUID.test(id) ? id : undefined;
+    }
+  }
+  return undefined;
 }
