@@ -12,10 +12,15 @@ Typical sequence: search_documents or browse_collections to find a document, rea
 
 Document content is markdown and must not start with a level 1 heading: the title is a separate field.`;
 
+/** The instructions for one user: the fixed text, then the workspace guidance of the admins, as the built-in Outline MCP server does. */
+export function instructionsFor(guidance: string | undefined): string {
+  return guidance ? `${instructions}\n\nGuidance from the admins of this workspace:\n${guidance}` : instructions;
+}
+
 export function createMcpServer(context: ToolContext): McpServer {
   const server = new McpServer(
     { name: "better-outline", title: "Outline", version: SERVER_VERSION, websiteUrl: context.publicUrl },
-    { capabilities: { tools: { listChanged: false } }, instructions },
+    { capabilities: { tools: { listChanged: false } }, instructions: instructionsFor(context.user.guidance) },
   );
   for (const register of toolRegistrars) {
     register(server, context);

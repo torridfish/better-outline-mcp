@@ -42,8 +42,20 @@ describe("Authenticator", () => {
       role: "admin",
       teamId: authInfo.team.id,
       teamName: "Test Team",
+      mcpAllowed: true,
     });
     expect(outline.calls[0]!.headers.authorization).toBe("Bearer good");
+  });
+
+  it("reads the MCP preference and the guidance of the workspace", async () => {
+    const team = (extra: object) => fakeOutline({ "/api/auth.info": () => ({ ...authInfo, team: { ...authInfo.team, ...extra } }) });
+    const off = await new Authenticator(testConfig, { fetch: team({ preferences: { mcp: false }, guidanceMCP: "  Write in English.  " }).fetch }).authenticate("a");
+    expect(off).toMatchObject({ mcpAllowed: false, guidance: "Write in English." });
+    const on = await new Authenticator(testConfig, { fetch: team({ preferences: { membersCanInvite: true }, guidanceMCP: "   " }).fetch }).authenticate("b");
+    expect(on).toMatchObject({ mcpAllowed: true });
+    expect(on!.guidance).toBeUndefined();
+    const explicit = await new Authenticator(testConfig, { fetch: team({ preferences: { mcp: true }, guidanceMCP: null }).fetch }).authenticate("c");
+    expect(explicit).toMatchObject({ mcpAllowed: true });
   });
 
   it.each([401, 403])("returns undefined when Outline answers %i", async (status) => {

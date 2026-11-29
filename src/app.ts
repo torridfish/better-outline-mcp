@@ -188,6 +188,10 @@ export function createApp(config: Config, options: AppOptions = {}): App {
         { "www-authenticate": bearerChallenge(config, config.mcpPath, "invalid_token") },
       );
     }
+    // The same rule as the built-in Outline MCP server, which answers 404 in this case.
+    if (!user.mcpAllowed) {
+      return rpcError(403, "MCP access is turned off for this Outline workspace. A workspace admin can turn it on in the Outline settings.");
+    }
 
     try {
       return await handler.fetch(request, {

@@ -68,6 +68,8 @@ The tools were tested against a real Outline 1.13.0 instance. These behaviors of
 - The server replaces the `/mcp` path of the Outline instance. Outline stays the OAuth authorization server, so the sign-in does not change.
 - Each request carries the user's Outline token. The server checks it with `auth.info` and uses it for all API calls, so each user keeps their own permissions. The server stores no credentials.
 - The built-in server stays available at `/mcp0` through a proxy in this server.
+- The workspace setting that turns off external MCP clients applies to this server too. The built-in server answers 404 in this case; this server answers 403 with a message, so that a client does not report a missing endpoint.
+- The MCP guidance of the workspace admins is added to the server instructions, as the built-in server does.
 
 ## Testing
 

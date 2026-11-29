@@ -8,11 +8,15 @@ export interface AuthUser {
   role?: string;
   teamId?: string;
   teamName?: string;
+  /** False when a workspace admin turned off external MCP clients (team preference "mcp"). */
+  mcpAllowed: boolean;
+  /** The workspace guidance for MCP clients that the admins wrote, if any. */
+  guidance?: string;
 }
 
 interface AuthInfoResponse {
   user: { id: string; name: string; role?: string };
-  team?: { id: string; name: string };
+  team?: { id: string; name: string; preferences?: Record<string, unknown> | null; guidanceMCP?: string | null };
 }
 
 interface CacheEntry {
@@ -102,6 +106,9 @@ export class Authenticator {
       role: info.user.role,
       teamId: info.team?.id,
       teamName: info.team?.name,
+      // Outline treats a missing preference as on.
+      mcpAllowed: info.team?.preferences?.mcp !== false,
+      guidance: typeof info.team?.guidanceMCP === "string" && info.team.guidanceMCP.trim() !== "" ? info.team.guidanceMCP.trim() : undefined,
     };
     if (!this.cache.has(key) && this.cache.size >= this.maxEntries) {
       const oldest = this.cache.keys().next().value;

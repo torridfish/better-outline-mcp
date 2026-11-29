@@ -25,6 +25,22 @@ describe("MCP endpoint", () => {
     expect(response.headers.get("www-authenticate")).toBe(`${challenge}, error="invalid_token"`);
   });
 
+  it("answers 403 when MCP access is turned off for the workspace, before any tool runs", async () => {
+    const outline = fakeOutline({ "/api/auth.info": () => ({ ...authInfo, team: { ...authInfo.team, preferences: { mcp: false } } }) });
+    const response = await createApp(testConfig, { fetch: outline.fetch }).fetch(mcpRequest("tools/call", { name: "browse_collections", arguments: {} }, { token: "tok" }));
+    expect(response.status).toBe(403);
+    expect(JSON.stringify(await response.json())).toContain("MCP access is turned off for this Outline workspace");
+    expect(outline.calls.map((call) => new URL(call.url).pathname)).toEqual(["/api/auth.info"]);
+  });
+
+  it("adds the workspace guidance to the instructions", async () => {
+    const outline = fakeOutline({ "/api/auth.info": () => ({ ...authInfo, team: { ...authInfo.team, guidanceMCP: "Put meeting notes in [Meetings]." } }) });
+    const response = await createApp(testConfig, { fetch: outline.fetch }).fetch(mcpRequest("initialize", initializeParams, { token: "tok" }));
+    const instructions: string = (await readRpc(response)).result.instructions;
+    expect(instructions.endsWith("\n\nGuidance from the admins of this workspace:\nPut meeting notes in [Meetings].")).toBe(true);
+    expect(instructions.startsWith("Tools for one Outline workspace")).toBe(true);
+  });
+
   it("answers 502 without a challenge when Outline cannot check the token", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const outline = fakeOutline({ "/api/auth.info": () => jsonResponse(500, { error: "internal_error", message: "boom" }) });
