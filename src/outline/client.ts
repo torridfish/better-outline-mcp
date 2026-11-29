@@ -36,7 +36,7 @@ export interface OutlineClientOptions {
   maxRetries?: number;
   /** Upper limit for one wait after HTTP 429, in milliseconds. */
   maxRetryDelayMs?: number;
-  sleep?: (ms: number) => Promise<void>;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** Time limit for one HTTP call, in milliseconds. */
   timeoutMs?: number;
   /** Aborts all calls, for example when the MCP client disconnects. */
@@ -62,7 +62,23 @@ export function retryAfterSeconds(header: string | null, now: number = Date.now(
   return Number.isNaN(date) ? undefined : Math.max(0, Math.ceil((date - now) / 1000));
 }
 
-const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+/** Waits, and rejects with the abort reason when the signal aborts during the wait. */
+export const abortableSleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 
 /**
  * Calls the Outline RPC API (`POST /api/<endpoint>`) with the bearer token of one user.
@@ -72,7 +88,7 @@ export class OutlineClient {
   private readonly fetchImpl: FetchLike;
   private readonly maxRetries: number;
   private readonly maxRetryDelayMs: number;
-  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly timeoutMs: number;
   private readonly signal?: AbortSignal;
   private readonly onUnauthorized?: () => void;
@@ -86,7 +102,7 @@ export class OutlineClient {
     this.fetchImpl = options.fetch ?? ((input, init) => fetch(input, init));
     this.maxRetries = options.maxRetries ?? 2;
     this.maxRetryDelayMs = options.maxRetryDelayMs ?? 10_000;
-    this.sleep = options.sleep ?? defaultSleep;
+    this.sleep = options.sleep ?? abortableSleep;
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.signal = options.signal;
     this.onUnauthorized = options.onUnauthorized;
@@ -126,7 +142,7 @@ export class OutlineClient {
         const waitMs = retryAfter !== undefined ? retryAfter * 1000 : 1000 * 2 ** attempt;
         if (waitMs <= this.maxRetryDelayMs) {
           await response.body?.cancel();
-          await this.sleep(waitMs);
+          await this.sleep(waitMs, this.signal);
           continue;
         }
       }

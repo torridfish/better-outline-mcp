@@ -68,6 +68,43 @@ describe.skipIf(!liveEnabled)("search_documents against a real Outline", () => {
     expect(titles.isError, titles.text).toBe(false);
   });
 
+  it("returns only documents that satisfy the filters", async () => {
+    // The parent of a result, taken from Outline itself, to check `under` without a query.
+    const { liveConfig, liveToken } = await import("./env.js");
+    const api = async (endpoint: string, body: object) =>
+      (await (await fetch(`${liveConfig().publicUrl}/api/${endpoint}`, { method: "POST", headers: { authorization: `Bearer ${liveToken}`, "content-type": "application/json" }, body: JSON.stringify(body) })).json()).data;
+    const child = (await api("documents.list", { limit: 100 })).find((d: { parentDocumentId: string | null }) => d.parentDocumentId);
+    if (child) {
+      const parent = await api("documents.info", { id: child.parentDocumentId });
+      const result = await liveTool("search_documents", { under: parent.urlId, limit: 50 });
+      expect(resultIds(result.text)).toContain(child.urlId);
+    }
+
+    // Nothing was updated after the year 2100, and everything before it.
+    expect((await liveTool("search_documents", { updated_after: "2100-01-01" })).text).toMatch(/^No documents match/);
+    const all = await liveTool("search_documents", { limit: 1 });
+    const before = await liveTool("search_documents", { updated_before: "2100-01-01", limit: 1 });
+    expect(before.text.split("\n")[0]).toBe(all.text.split("\n")[0]);
+
+    // Drafts are marked, and published results are not.
+    const drafts = await liveTool("search_documents", { status: "draft", limit: 50 });
+    for (const line of drafts.text.split("\n").filter((l) => /^ {2}(in: |updated )/.test(l))) {
+      expect(line.endsWith("| draft"), line).toBe(true);
+    }
+    const trash = await liveTool("search_documents", { status: "deleted", limit: 50 });
+    for (const line of trash.text.split("\n").filter((l) => /^ {2}(in: |updated )/.test(l))) {
+      expect(line.endsWith("| deleted"), line).toBe(true);
+    }
+  });
+
+  it("fails in the same way for an unknown UUID and an unknown url id", async () => {
+    for (const args of [{ under: "00000000-0000-4000-8000-000000000000" }, { under: "00000000-0000-4000-8000-000000000000", query: "a" }, { links_to: "AAAAAAAAAA" }]) {
+      const result = await liveTool("search_documents", args);
+      expect(result.isError, JSON.stringify(args)).toBe(true);
+      expect(result.text).not.toContain("write");
+    }
+  });
+
   it("accepts a date-time with offset", async () => {
     const result = await liveTool("search_documents", { updated_after: "2020-01-01T09:00:00+08:00", limit: 1 });
     expect(result.isError, result.text).toBe(false);
@@ -89,8 +126,10 @@ describe.skipIf(!liveEnabled)("search_documents against a real Outline", () => {
     const collection = (await response.json()).data[0];
     const result = await liveTool("search_documents", { collection: collection.urlId, limit: 50 });
     expect(result.isError, result.text).toBe(false);
-    for (const line of result.text.split("\n").filter((l) => l.startsWith("  in: "))) {
-      expect(line.startsWith(`  in: ${collection.name}`)).toBe(true);
+    const lines = result.text.split("\n").filter((l) => l.startsWith("  in: "));
+    expect(lines.length).toBe(resultIds(result.text).length);
+    for (const line of lines) {
+      expect(line.startsWith(`  in: ${collection.name} | `) || line.startsWith(`  in: ${collection.name} › `), line).toBe(true);
     }
   });
 

@@ -8,19 +8,31 @@ export interface TreeLocation {
   node: NavigationNode;
 }
 
+/** The fields of a document that decide where it is in a tree. */
+export type Locatable = Pick<OutlineDocument, "id" | "collectionId"> & Partial<Pick<OutlineDocument, "parentDocumentId" | "publishedAt" | "archivedAt" | "deletedAt">>;
+
+/** Maximum number of `collections.documents` calls at the same time. */
+const TREE_CONCURRENCY = 4;
+
 /**
  * Looks up collections and document trees, and remembers the answers.
  * One instance serves one MCP request of one user, so nothing is shared between users
  * and nothing is stale for longer than one tool call.
+ * A failed lookup is remembered too: one tool call does not repeat a call that failed.
  */
 export class Workspace {
   private collectionsPromise?: Promise<OutlineCollection[]>;
+  /** Collections that are not in the list (for example archived ones), by UUID. */
+  private readonly extraCollections = new Map<string, OutlineCollection>();
+  private readonly documents = new Map<string, Promise<OutlineDocument>>();
   private readonly trees = new Map<string, Promise<NavigationNode[] | undefined>>();
   private readonly locations = new Map<string, Promise<Map<string, TreeLocation>>>();
+  private treeCallsRunning = 0;
+  private readonly treeQueue: Array<() => void> = [];
 
   constructor(private readonly client: OutlineClient) {}
 
-  /** All collections that the user can read. */
+  /** All collections that the user can read and that are not archived. */
   collections(): Promise<OutlineCollection[]> {
     this.collectionsPromise ??= this.client.list<OutlineCollection>("collections.list");
     return this.collectionsPromise;
@@ -28,33 +40,63 @@ export class Workspace {
 
   /** @returns the collection with this UUID, or undefined when the user cannot read it. */
   async collection(id: string): Promise<OutlineCollection | undefined> {
-    return (await this.collections()).find((collection) => collection.id === id);
+    return this.extraCollections.get(id) ?? (await this.collections()).find((collection) => collection.id === id);
   }
 
   /**
    * Finds a collection from a reference that a model wrote (url id, UUID or URL).
-   * @throws OutlineApiError with status 404 when no such collection exists.
+   * @throws OutlineApiError with status 403 or 404 when the user cannot read such a collection.
    */
   async resolveCollection(reference: string): Promise<OutlineCollection> {
     const id = parseReference("collection", reference);
-    const known = (await this.collections()).find((collection) => (isUuid(id) ? collection.id === id : collection.urlId === id));
+    const matches = (collection: OutlineCollection) => (isUuid(id) ? collection.id === id : collection.urlId === id);
+    const known = [...this.extraCollections.values()].find(matches) ?? (await this.collections()).find(matches);
     if (known) {
       return known;
     }
     // Not in the list: for example an archived collection.
-    return (await this.client.post<OutlineCollection>("collections.info", { id })).data;
+    const collection = (await this.client.post<OutlineCollection>("collections.info", { id })).data;
+    this.extraCollections.set(collection.id, collection);
+    return collection;
   }
 
   /**
-   * Converts a document reference into the UUID that most endpoints need.
-   * A UUID is returned without an API call.
+   * Reads a document from a reference that a model wrote (url id, UUID or URL).
+   * The check is the same for every form of reference, so an unknown UUID fails like an unknown url id.
+   * @throws OutlineApiError with status 403 or 404 when the user cannot read such a document.
    */
-  async resolveDocumentId(reference: string): Promise<string> {
+  resolveDocument(reference: string): Promise<OutlineDocument> {
     const id = parseReference("document", reference);
-    if (isUuid(id)) {
-      return id;
+    let promise = this.documents.get(id);
+    if (!promise) {
+      promise = this.client.post<OutlineDocument>("documents.info", { id }).then((response) => response.data);
+      this.documents.set(id, promise);
+      // Remember the answer under both ids, so that a later lookup by the other id makes no call.
+      void promise.then(
+        (document) => {
+          this.documents.set(document.id, promise!);
+          if (document.urlId) {
+            this.documents.set(document.urlId, promise!);
+          }
+        },
+        () => {},
+      );
     }
-    return (await this.client.post<OutlineDocument>("documents.info", { id })).data.id;
+    return promise;
+  }
+
+  /** Runs `task` when fewer than TREE_CONCURRENCY tree calls are running. */
+  private async limited<T>(task: () => Promise<T>): Promise<T> {
+    if (this.treeCallsRunning >= TREE_CONCURRENCY) {
+      await new Promise<void>((resolve) => this.treeQueue.push(resolve));
+    }
+    this.treeCallsRunning += 1;
+    try {
+      return await task();
+    } finally {
+      this.treeCallsRunning -= 1;
+      this.treeQueue.shift()?.();
+    }
   }
 
   /**
@@ -64,8 +106,7 @@ export class Workspace {
   tree(collectionId: string): Promise<NavigationNode[] | undefined> {
     let promise = this.trees.get(collectionId);
     if (!promise) {
-      promise = this.client
-        .post<NavigationNode[]>("collections.documents", { id: collectionId })
+      promise = this.limited(() => this.client.post<NavigationNode[]>("collections.documents", { id: collectionId }))
         .then((response) => response.data)
         .catch((error: unknown) => {
           if (error instanceof OutlineApiError && (error.status === 403 || error.status === 404)) {
@@ -98,7 +139,7 @@ export class Workspace {
   }
 
   /** Where a published document is in the tree of its collection, or undefined (for example for a draft). */
-  async locate(document: Pick<OutlineDocument, "id" | "collectionId">): Promise<TreeLocation | undefined> {
+  async locate(document: Locatable): Promise<TreeLocation | undefined> {
     if (!document.collectionId) {
       return undefined;
     }
@@ -108,16 +149,26 @@ export class Workspace {
   /**
    * The readable location of a document: "collection › ancestor › parent".
    * The title of the document itself is not part of it.
-   * Drafts and archived documents are not in the tree, so only the collection name is returned for them.
+   *
+   * The tree is read only when it can add something: for a published document that has a parent.
+   * Drafts, archived and deleted documents are not in the tree, so only the collection name is returned for them.
+   * When the tree cannot be read, the collection name is still returned.
+   *
+   * @returns undefined when the document has no collection or the user cannot read the collection.
    */
-  async breadcrumb(document: Pick<OutlineDocument, "id" | "collectionId">): Promise<string | undefined> {
+  async breadcrumb(document: Locatable): Promise<string | undefined> {
     if (!document.collectionId) {
       return undefined;
     }
-    const [collection, location] = await Promise.all([this.collection(document.collectionId), this.locate(document)]);
+    const collection = await this.collection(document.collectionId);
     if (!collection) {
       return undefined;
     }
+    const inTree = document.publishedAt !== null && !document.archivedAt && !document.deletedAt;
+    if (!inTree || document.parentDocumentId === null) {
+      return collection.name;
+    }
+    const location = await this.locate(document).catch(() => undefined);
     return [collection.name, ...(location?.ancestors ?? [])].join(" › ");
   }
 }

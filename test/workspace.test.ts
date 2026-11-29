@@ -43,16 +43,58 @@ describe("Workspace", () => {
     await expect(workspace.resolveCollection("Unknown0000")).rejects.toMatchObject({ status: 404 });
   });
 
-  it("returns a UUID document reference without an API call", async () => {
-    const { outline, workspace } = setup({});
-    expect(await workspace.resolveDocumentId(ids.gcg.toUpperCase())).toBe(ids.gcg);
-    expect(outline.calls).toHaveLength(0);
+  it("checks every form of document reference with documents.info", async () => {
+    const { outline, workspace } = setup({ "/api/documents.info": () => ({ id: ids.gcg, urlId: "MUGzqqut4E" }) });
+    expect((await workspace.resolveDocument("https://outline.example.com/doc/gcg-study-MUGzqqut4E")).id).toBe(ids.gcg);
+    expect(outline.calls[0]!.body).toEqual({ id: "MUGzqqut4E" });
   });
 
-  it("asks documents.info for the UUID of a url id", async () => {
-    const { outline, workspace } = setup({ "/api/documents.info": () => ({ id: ids.gcg }) });
-    expect(await workspace.resolveDocumentId("https://outline.example.com/doc/gcg-study-MUGzqqut4E")).toBe(ids.gcg);
-    expect(outline.calls[0]!.body).toEqual({ id: "MUGzqqut4E" });
+  it("reads a document once for its url id and its UUID", async () => {
+    const { outline, workspace } = setup({ "/api/documents.info": () => ({ id: ids.gcg, urlId: "MUGzqqut4E" }) });
+    await workspace.resolveDocument("MUGzqqut4E");
+    await workspace.resolveDocument(ids.gcg.toUpperCase());
+    await workspace.resolveDocument("[MUGzqqut4E]");
+    expect(outline.calls).toHaveLength(1);
+  });
+
+  it("fails in the same way for an unknown UUID and an unknown url id", async () => {
+    const { workspace } = setup({ "/api/documents.info": () => jsonResponse(404, { error: "not_found", message: "Not found" }) });
+    await expect(workspace.resolveDocument("AAAAAAAAAA")).rejects.toMatchObject({ status: 404 });
+    await expect(workspace.resolveDocument("00000000-0000-4000-8000-000000000000")).rejects.toMatchObject({ status: 404 });
+  });
+
+  it("remembers a collection that came from collections.info", async () => {
+    const archived = { id: ids.gcg, url: "/collection/old-ArchivedCol1", urlId: "ArchivedCol1", name: "old", archivedAt: "2026-01-01T00:00:00Z" };
+    const { outline, workspace } = setup({ ...workspaceRoutes, "/api/collections.info": () => archived });
+    await workspace.resolveCollection("ArchivedCol1");
+    await workspace.resolveCollection(ids.gcg);
+    expect(paths(outline).filter((path) => path === "/api/collections.info")).toHaveLength(1);
+    expect(await workspace.breadcrumb({ id: ids.draft, collectionId: ids.gcg, parentDocumentId: null, publishedAt: "2026-01-01T00:00:00Z", archivedAt: "2026-01-01T00:00:00Z", deletedAt: null })).toBe("old");
+  });
+
+  it("runs at most 4 tree calls at the same time", async () => {
+    let running = 0;
+    let peak = 0;
+    const { workspace } = setup({
+      "/api/collections.documents": async () => {
+        running += 1;
+        peak = Math.max(peak, running);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        running -= 1;
+        return [];
+      },
+    });
+    const trees = await Promise.all(Array.from({ length: 12 }, (_, i) => workspace.tree(`collection-${i}`)));
+    expect(trees).toHaveLength(12);
+    expect(peak).toBe(4);
+  });
+
+  it("continues the queue after a tree call failed", async () => {
+    let n = 0;
+    const { workspace } = setup({ "/api/collections.documents": () => (++n <= 4 ? jsonResponse(500, { error: "x", message: "boom" }) : []) });
+    const results = await Promise.allSettled(Array.from({ length: 8 }, (_, i) => workspace.tree(`collection-${i}`)));
+    expect(results.filter((r) => r.status === "rejected")).toHaveLength(4);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(4);
   });
 
   it("loads the tree of a collection once, also for concurrent callers", async () => {
@@ -82,6 +124,32 @@ describe("Workspace", () => {
     expect(await workspace.breadcrumb({ id: ids.guitar, collectionId: ids.music })).toBe("music");
   });
 
+  const published = { publishedAt: "2026-01-01T00:00:00Z", archivedAt: null, deletedAt: null };
+
+  it.each([
+    ["a top-level document", { ...published, parentDocumentId: null }],
+    ["a draft", { ...published, publishedAt: null, parentDocumentId: ids.note }],
+    ["an archived document", { ...published, archivedAt: "2026-02-01T00:00:00Z", parentDocumentId: ids.note }],
+    ["a deleted document", { ...published, deletedAt: "2026-02-01T00:00:00Z", parentDocumentId: ids.note }],
+  ])("does not read the tree for %s", async (_label, fields) => {
+    const { outline, workspace } = setup();
+    expect(await workspace.breadcrumb({ id: ids.day, collectionId: ids.music, ...fields })).toBe("music");
+    expect(paths(outline)).toEqual(["/api/collections.list"]);
+  });
+
+  it("does not read the tree of a collection that the user cannot read", async () => {
+    const { outline, workspace } = setup();
+    expect(await workspace.breadcrumb({ id: ids.day, collectionId: ids.gcg, ...published, parentDocumentId: ids.note })).toBeUndefined();
+    expect(paths(outline)).toEqual(["/api/collections.list"]);
+  });
+
+  it.each([500, 429])("keeps the collection name when the tree answers %i", async (status) => {
+    const outline = fakeOutline({ ...workspaceRoutes, "/api/collections.documents": () => jsonResponse(status, { error: "x", message: "boom" }) });
+    // No retries, so that the 429 case does not wait.
+    const client = new OutlineClient(testConfig, "tok", { fetch: outline.fetch, maxRetries: 0 });
+    expect(await new Workspace(client).breadcrumb({ id: ids.day, collectionId: ids.music, ...published, parentDocumentId: ids.note })).toBe("music");
+  });
+
   it("gives only the collection name for a document that is not in the tree", async () => {
     const { workspace } = setup();
     expect(await workspace.breadcrumb({ id: ids.draft, collectionId: ids.music })).toBe("music");
@@ -92,6 +160,7 @@ describe("Workspace", () => {
     expect(await workspace.breadcrumb({ id: ids.draft, collectionId: null })).toBeUndefined();
     expect(outline.calls).toHaveLength(0);
     expect(await workspace.breadcrumb({ id: ids.draft, collectionId: ids.gcg })).toBeUndefined();
+    expect(paths(outline)).toEqual(["/api/collections.list"]);
   });
 
   it("still gives the collection name when the tree cannot be read", async () => {

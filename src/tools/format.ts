@@ -32,7 +32,7 @@ export function cleanSnippet(context: string | null | undefined, maxLength = 240
   if (!context) {
     return "";
   }
-  let text = context
+  const text = context
     .replace(/<\/?b>/g, "")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
@@ -41,10 +41,20 @@ export function cleanSnippet(context: string | null | undefined, maxLength = 240
     .replace(/&amp;/g, "&")
     .replace(/\s+/g, " ")
     .trim();
-  if (text.length > maxLength) {
-    text = `${text.slice(0, maxLength - 1).trimEnd()}…`;
+  return truncate(text, maxLength);
+}
+
+/** Shortens text to at most `maxLength` characters and marks the cut with "…". Does not split a surrogate pair. */
+export function truncate(text: string, maxLength: number): string {
+  if (text.length <= maxLength) {
+    return text;
   }
-  return text;
+  let cut = text.slice(0, maxLength - 1);
+  const last = cut.charCodeAt(cut.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) {
+    cut = cut.slice(0, -1);
+  }
+  return `${cut.trimEnd()}…`;
 }
 
 export function plural(count: number, singular: string, pluralForm = `${singular}s`): string {

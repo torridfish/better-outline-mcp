@@ -172,7 +172,7 @@ export function createApp(config: Config, options: AppOptions = {}): App {
 
     let user: AuthUser | undefined;
     try {
-      user = await authenticator.authenticate(token);
+      user = await authenticator.authenticate(token, request.signal);
     } catch (error) {
       console.error("Token check failed:", error instanceof Error ? error.message : error);
       if (error instanceof OutlineApiError && error.status === 429) {

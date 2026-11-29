@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { OutlineApiError, OutlineClient, retryAfterSeconds } from "../src/outline/client.js";
+import { abortableSleep, OutlineApiError, OutlineClient, retryAfterSeconds } from "../src/outline/client.js";
 import { fakeOutline, jsonResponse, testConfig } from "./helpers.js";
 
 describe("OutlineClient.post", () => {
@@ -70,25 +70,25 @@ describe("OutlineClient.post", () => {
     const outline = fakeOutline({
       "/api/x": () => (++n < 3 ? jsonResponse(429, { error: "rate_limit_exceeded", message: "slow down" }, { "retry-after": "2" }) : { ok: 1 }),
     });
-    const sleep = vi.fn(async () => {});
+    const sleep = vi.fn(async (_ms: number, _signal?: AbortSignal) => {});
     const result = await new OutlineClient(testConfig, "tok", { fetch: outline.fetch, sleep }).post("x");
     expect(result.data).toEqual({ ok: 1 });
-    expect(sleep.mock.calls).toEqual([[2000], [2000]]);
+    expect(sleep.mock.calls.map((call) => call[0])).toEqual([2000, 2000]);
     expect(outline.calls).toHaveLength(3);
   });
 
   it("stops after maxRetries", async () => {
     const outline = fakeOutline({ "/api/x": () => jsonResponse(429, { error: "rate_limit_exceeded", message: "slow down" }) });
-    const sleep = vi.fn(async () => {});
+    const sleep = vi.fn(async (_ms: number, _signal?: AbortSignal) => {});
     const error = await new OutlineClient(testConfig, "tok", { fetch: outline.fetch, sleep, maxRetries: 1 }).post("x").catch((e) => e);
     expect(error).toMatchObject({ status: 429 });
     expect(outline.calls).toHaveLength(2);
-    expect(sleep.mock.calls).toEqual([[1000]]);
+    expect(sleep.mock.calls.map((call) => call[0])).toEqual([1000]);
   });
 
   it("does not wait when Retry-After is longer than the limit", async () => {
     const outline = fakeOutline({ "/api/x": () => jsonResponse(429, { error: "rate_limit_exceeded", message: "slow down" }, { "retry-after": "60" }) });
-    const sleep = vi.fn(async () => {});
+    const sleep = vi.fn(async (_ms: number, _signal?: AbortSignal) => {});
     const error = await new OutlineClient(testConfig, "tok", { fetch: outline.fetch, sleep }).post("x").catch((e) => e);
     expect(error).toMatchObject({ status: 429 });
     expect(sleep).not.toHaveBeenCalled();
@@ -103,9 +103,9 @@ describe("OutlineClient.post options", () => {
     const outline = fakeOutline({
       "/api/x": () => (++n < 2 ? jsonResponse(429, { error: "rate_limit_exceeded", message: "slow" }, { "retry-after": "Sun, 29 Nov 2026 05:00:03 GMT" }) : { ok: 1 }),
     });
-    const sleep = vi.fn(async () => {});
+    const sleep = vi.fn(async (_ms: number, _signal?: AbortSignal) => {});
     await new OutlineClient(testConfig, "tok", { fetch: outline.fetch, sleep, now: () => now }).post("x");
-    expect(sleep.mock.calls).toEqual([[3000]]);
+    expect(sleep.mock.calls.map((call) => call[0])).toEqual([3000]);
   });
 
   it("does not retry when the Retry-After date is later than the limit", async () => {
@@ -113,7 +113,7 @@ describe("OutlineClient.post options", () => {
     const outline = fakeOutline({
       "/api/x": () => jsonResponse(429, { error: "rate_limit_exceeded", message: "slow" }, { "retry-after": "Sun, 29 Nov 2026 05:10:00 GMT" }),
     });
-    const sleep = vi.fn(async () => {});
+    const sleep = vi.fn(async (_ms: number, _signal?: AbortSignal) => {});
     const error = await new OutlineClient(testConfig, "tok", { fetch: outline.fetch, sleep, now: () => now }).post("x").catch((e) => e);
     expect(error).toMatchObject({ status: 429, retryAfterSeconds: 600 });
     expect(sleep).not.toHaveBeenCalled();
@@ -150,6 +150,35 @@ describe("OutlineClient.post options", () => {
     const pending = new OutlineClient(testConfig, "tok", { fetch, signal: controller.signal }).post("x").catch((e) => e);
     controller.abort(new Error("client went away"));
     expect((await pending).message).toBe("client went away");
+  });
+});
+
+describe("abortableSleep", () => {
+  it("resolves after the time", async () => {
+    await expect(abortableSleep(5)).resolves.toBeUndefined();
+  });
+
+  it("rejects at once when the signal aborts during the wait", async () => {
+    const controller = new AbortController();
+    const started = Date.now();
+    const pending = abortableSleep(10_000, controller.signal).catch((e) => e);
+    controller.abort(new Error("gone"));
+    expect((await pending).message).toBe("gone");
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
+  it("rejects without a wait when the signal is already aborted", async () => {
+    await expect(abortableSleep(10_000, AbortSignal.abort(new Error("gone")))).rejects.toThrow("gone");
+  });
+
+  it("stops the wait between retries when the client disconnects", async () => {
+    const controller = new AbortController();
+    const outline = fakeOutline({ "/api/x": () => jsonResponse(429, { error: "rate_limit_exceeded", message: "slow" }, { "retry-after": "5" }) });
+    const pending = new OutlineClient(testConfig, "tok", { fetch: outline.fetch, signal: controller.signal }).post("x").catch((e) => e);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    controller.abort(new Error("client went away"));
+    expect((await pending).message).toBe("client went away");
+    expect(outline.calls).toHaveLength(1);
   });
 });
 

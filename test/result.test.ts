@@ -20,13 +20,23 @@ describe("describeError", () => {
 
   it.each([
     [401, /sign in/],
-    [403, /permission.*"write" scope/],
+    [403, /refused access \(documents\.info: msg\).*no permission.*does not exist.*trash\.$/],
     [404, /did not find.*documents\.info.*search_documents/],
     [409, /^Conflict: msg$/],
     [429, /rate limit/i],
     [500, /HTTP 500, code\): msg/],
   ])("explains HTTP %i", (status, pattern) => {
     expect(describeError(api(status))).toMatch(pattern);
+  });
+
+  it("names the write scope for a 403 on an endpoint that changes data, and not for one that reads", () => {
+    const forbidden = (endpoint: string) => describeError(new OutlineApiError(endpoint, 403, "authorization_error", "Authorization error"));
+    for (const endpoint of ["documents.update", "documents.create", "comments.create", "collections.delete", "documents.move"]) {
+      expect(forbidden(endpoint), endpoint).toContain('"write" scope');
+    }
+    for (const endpoint of ["documents.info", "documents.search", "documents.search_titles", "documents.list", "collections.documents", "documents.deleted", "users.list", "revisions.info"]) {
+      expect(forbidden(endpoint), endpoint).not.toContain("write");
+    }
   });
 
   it("labels unknown errors as internal", () => {

@@ -75,7 +75,7 @@ export class Authenticator {
     return createHash("sha256").update(token).digest("hex");
   }
 
-  async authenticate(token: string): Promise<AuthUser | undefined> {
+  async authenticate(token: string, signal?: AbortSignal): Promise<AuthUser | undefined> {
     const key = Authenticator.key(token);
     const cached = this.cache.get(key);
     if (cached && cached.expiresAt > this.now()) {
@@ -83,7 +83,7 @@ export class Authenticator {
     }
     this.cache.delete(key);
 
-    const client = new OutlineClient(this.config, token, { fetch: this.options.fetch, maxRetries: 0 });
+    const client = new OutlineClient(this.config, token, { fetch: this.options.fetch, maxRetries: 0, signal });
     let info: AuthInfoResponse;
     try {
       info = (await client.post<AuthInfoResponse>("auth.info")).data;

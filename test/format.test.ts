@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cleanSnippet, displayTitle, documentStatus, isoDate, plural } from "../src/tools/format.js";
+import { cleanSnippet, displayTitle, documentStatus, isoDate, plural, truncate } from "../src/tools/format.js";
 
 describe("isoDate", () => {
   it.each([
@@ -57,6 +57,22 @@ describe("cleanSnippet", () => {
     expect(cleanSnippet(undefined)).toBe("");
     expect(cleanSnippet(null)).toBe("");
     expect(cleanSnippet("   ")).toBe("");
+  });
+});
+
+describe("truncate", () => {
+  it("keeps text that fits", () => {
+    expect(truncate("abc", 3)).toBe("abc");
+  });
+
+  it("cuts to the maximum length, including the mark", () => {
+    expect(truncate("abcdef", 4)).toBe("abc…");
+  });
+
+  it("does not split a surrogate pair", () => {
+    const result = truncate("ab😀cdef", 4);
+    expect(result).toBe("ab…");
+    expect(result.isWellFormed()).toBe(true);
   });
 });
 

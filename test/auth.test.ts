@@ -63,6 +63,15 @@ describe("Authenticator", () => {
     await expect(new Authenticator(testConfig, { fetch: outline.fetch }).authenticate("tok")).rejects.toMatchObject({ code: "invalid_response" });
   });
 
+  it("passes the abort signal to the Outline call", async () => {
+    const outline = fakeOutline({ "/api/auth.info": () => authInfo });
+    const controller = new AbortController();
+    await new Authenticator(testConfig, { fetch: outline.fetch }).authenticate("tok", controller.signal);
+    expect(outline.calls[0]!.signal?.aborted).toBe(false);
+    controller.abort();
+    expect(outline.calls[0]!.signal?.aborted).toBe(true);
+  });
+
   it("checks an invalidated token again", async () => {
     const outline = fakeOutline({ "/api/auth.info": () => authInfo });
     const auth = new Authenticator(testConfig, { fetch: outline.fetch });

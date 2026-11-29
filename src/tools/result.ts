@@ -10,6 +10,9 @@ export class ToolInputError extends Error {
   }
 }
 
+/** Endpoints that only read. An access token with the "read" scope is enough for them. */
+const READ_ENDPOINT = /\.(info|list|search|search_titles|documents|deleted|drafts|archived|redirect|export)$/;
+
 export function ok(text: string, structuredContent?: Record<string, unknown>): CallToolResult {
   return {
     content: [{ type: "text", text }],
@@ -30,8 +33,12 @@ export function describeError(error: unknown): string {
     switch (error.status) {
       case 401:
         return "Outline rejected the access token. The user must sign in to the MCP server again.";
-      case 403:
-        return `Outline refused this operation (${error.message}). The user does not have the permission, or the access token does not have the "write" scope.`;
+      case 403: {
+        // Outline also answers 403 for a resource that does not exist or is in the trash, when it checks the permission first.
+        const causes = "the user has no permission for it, or it does not exist, or it is in the trash";
+        const scope = READ_ENDPOINT.test(error.endpoint) ? "" : ' For a change, the access token also needs the "write" scope.';
+        return `Outline refused access (${error.endpoint}: ${error.message}). Possible causes: ${causes}.${scope}`;
+      }
       case 404:
         return `Outline did not find the resource (${error.endpoint}). Check the id. Use search_documents or browse_collections to get a current id.`;
       case 409:

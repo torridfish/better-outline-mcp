@@ -13,8 +13,20 @@ const page = (data: unknown[], total?: number) => (body: { limit: number; offset
 
 const hit = (overrides = {}, context = " rows.\nThe <b>GCG</b> family\n") => ({ ranking: 0.7, context, document: document(overrides) });
 
+/** documents.info for the references that the tests use. */
+const info: Route = (body: { id: string }) => {
+  const known: Record<string, object> = {
+    mKdTAojAQw: document({ id: ids.guitar, urlId: "mKdTAojAQw", title: "guitar", parentDocumentId: null }),
+    [ids.guitar]: document({ id: ids.guitar, urlId: "mKdTAojAQw", title: "guitar", parentDocumentId: null }),
+    xx1Ea07nhJ: document({ id: ids.note, urlId: "xx1Ea07nhJ", title: "note", parentDocumentId: ids.guitar }),
+    [ids.note]: document({ id: ids.note, urlId: "xx1Ea07nhJ", title: "note", parentDocumentId: ids.guitar }),
+    TrashedDoc1: document({ id: ids.draft, urlId: "TrashedDoc1", title: "old plan", deletedAt: "2026-11-20T00:00:00Z" }),
+  };
+  return known[body.id] ?? jsonResponse(404, { error: "not_found", message: "Document not found" });
+};
+
 function search(routes: Record<string, Route>, args: Record<string, unknown>) {
-  return callTool({ ...workspaceRoutes, ...routes }, "search_documents", args);
+  return callTool({ ...workspaceRoutes, "/api/documents.info": info, ...routes }, "search_documents", args);
 }
 
 /** The call to the search or list endpoint, without the lookups for breadcrumbs. */
@@ -77,7 +89,7 @@ describe("search_documents routing", () => {
 
   it("builds all filters", async () => {
     const result = await search(
-      { "/api/documents.search": page([]), "/api/documents.info": () => ({ id: ids.guitar }) },
+      { "/api/documents.search": page([]) },
       {
         query: "chord",
         collection: "[D2vpoD4pxc]",
@@ -116,13 +128,32 @@ describe("search_documents routing", () => {
   });
 
   it("lists backlinks", async () => {
-    const result = await search({ "/api/documents.list": page([]), "/api/documents.info": () => ({ id: ids.note }) }, { links_to: "https://outline.example.com/doc/note-xx1Ea07nhJ" });
+    const result = await search({ "/api/documents.list": page([]) }, { links_to: "https://outline.example.com/doc/note-xx1Ea07nhJ" });
     expect(main(result.calls).body).toMatchObject({ backlinkDocumentId: ids.note, filters: published });
   });
 
   it("sends no sort for relevance", async () => {
     const result = await search({ "/api/documents.search": page([]) }, { query: "a", sort: "relevance" });
     expect(main(result.calls).body).not.toHaveProperty("sort");
+  });
+
+  it.each(["2026-11-01", "2026-11-01T09:00:00+08:00", "2026-11-01T01:00:00Z", "2026-11-01T01:00:00.123Z", "-P7D", "-P2W", "-P1Y2M3D", "-PT12H", "-P1DT2H30M"])(
+    "accepts the time value %s",
+    async (value) => {
+      const result = await search({ "/api/documents.list": page([]) }, { updated_after: value });
+      expect(result.isError, result.text).toBe(false);
+      expect((main(result.calls).body as any).filters.at(-1)).toEqual({ field: "updatedAt", operator: "gte", value });
+    },
+  );
+
+  it("treats whitespace-only values as not given", async () => {
+    const blank = { query: "  ", collection: " ", under: "", created_by: " ", edited_by: "", updated_after: " ", updated_before: "", links_to: " " };
+    const result = await search({ "/api/documents.list": page([]) }, blank);
+    expect(result.isError, result.text).toBe(false);
+    expect(main(result.calls).body).toEqual({ limit: 20, offset: 0, filters: published, sort: "updatedAt", direction: "DESC" });
+
+    const trash = await search({ "/api/documents.deleted": page([]) }, { ...blank, status: "deleted" });
+    expect(trash.isError, trash.text).toBe(false);
   });
 
   it("accepts limit and offset as strings", async () => {
@@ -137,6 +168,22 @@ describe("search_documents input errors", () => {
     [{ sort: "relevance" }, /"relevance" needs a query/],
     [{ query: "a", links_to: ids.note }, /links_to cannot be combined with query/],
     [{ status: "deleted", query: "a", collection: "D2vpoD4pxc" }, /does not accept: query, collection\./],
+    // The trash message comes first: it must not ask for a parameter that the trash rejects.
+    [{ status: "deleted", title_only: true }, /does not accept: title_only\./],
+    [{ status: "deleted", sort: "relevance" }, /does not accept: sort "relevance"\./],
+    [{ status: "deleted", query: "a", links_to: "xx1Ea07nhJ", sort: "relevance" }, /does not accept: query, links_to, sort "relevance"\./],
+    [{ under: "TrashedDoc1", query: "a" }, /under refers to "old plan", which is in the trash/],
+    [{ links_to: "TrashedDoc1" }, /links_to refers to "old plan", which is in the trash/],
+    [{ under: "AAAAAAAAAA" }, /did not find.*documents\.info/],
+    [{ under: "00000000-0000-4000-8000-000000000000", query: "a" }, /did not find.*documents\.info/],
+    [{ links_to: "00000000-0000-4000-8000-000000000000" }, /did not find.*documents\.info/],
+    // Outline rejects these time values, so the tool must reject them first, with its own message.
+    [{ updated_after: "2026-11-28T09:00Z" }, /is not valid.*seconds and offset/],
+    [{ updated_after: "2026-11-28T09:00+08:00" }, /is not valid/],
+    [{ updated_after: "-P1W2D" }, /is not valid/],
+    [{ updated_after: "-P1DT" }, /is not valid/],
+    [{ updated_after: "2026-02-31" }, /is not valid/],
+    [{ updated_after: "P7D" }, /is not valid/],
     [{ updated_after: "yesterday" }, /updated_after "yesterday" is not valid.*-P7D/],
     [{ updated_before: "2026-11-29T09:00:00" }, /updated_before .* is not valid/],
     [{ updated_after: "-P" }, /is not valid/],
@@ -208,6 +255,40 @@ describe("search_documents output", () => {
     expect(result.text).toContain("[cOEBRahSNV] 2026-11-28\n  updated 2026-11-29 | rev 24 | draft");
   });
 
+  it("returns no structured content", async () => {
+    const result = await search({ "/api/documents.search": page([hit()], 1) }, { query: "GCG" });
+    expect(result.raw.result.structuredContent).toBeUndefined();
+    expect(result.raw.result.content).toHaveLength(1);
+  });
+
+  it("keeps the collection name when the tree lookup fails", async () => {
+    const result = await search(
+      { "/api/documents.list": page([document()], 1), "/api/collections.documents": () => jsonResponse(500, { error: "x", message: "boom" }) },
+      {},
+    );
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain("[cOEBRahSNV] 2026-11-28\n  in: music | updated 2026-11-29 | rev 24");
+  });
+
+  it("does not read a tree for drafts, archived, deleted and top-level documents", async () => {
+    const docs = [
+      document({ publishedAt: null }),
+      document({ archivedAt: "2026-11-20T00:00:00Z" }),
+      document({ deletedAt: "2026-11-20T00:00:00Z" }),
+      document({ parentDocumentId: null }),
+    ];
+    const result = await search({ "/api/documents.list": page(docs, 4) }, {});
+    expect(result.calls.filter((call) => call.url.endsWith("collections.documents"))).toHaveLength(0);
+    expect(result.text.match(/in: music \|/g)).toHaveLength(4);
+  });
+
+  it("does not split an emoji at the end of a long match", async () => {
+    const context = `${"a".repeat(298)}😀${"b".repeat(50)}`;
+    const result = await search({ "/api/documents.search": page([hit({}, context)], 1) }, { query: "a" });
+    expect(result.text.isWellFormed()).toBe(true);
+    expect(result.text).toContain(`${"a".repeat(298)}…`);
+  });
+
   it("still returns results when the breadcrumb lookup fails", async () => {
     const result = await search(
       { "/api/documents.list": page([document()], 1), "/api/collections.list": () => jsonResponse(500, { error: "x", message: "boom" }) },
@@ -262,6 +343,19 @@ describe("search_documents paging text", () => {
   it("gives no status hint when a status was given", async () => {
     const result = await search({ "/api/documents.list": page([], 0) }, { status: "draft" });
     expect(result.text).toBe("No documents match.");
+  });
+
+  it("uses the singular for one match before the offset", async () => {
+    expect((await search({ "/api/documents.list": page([], 1) }, { offset: 20 })).text).toBe("No results at offset 20: only 1 document matches.");
+  });
+
+  it("gives the normal message and hints when nothing matches at all, also with an offset", async () => {
+    expect((await search({ "/api/documents.search": page([], 0) }, { query: "zzz", offset: 20 })).text).toMatch(/^No documents match\. Full-text search/);
+  });
+
+  it("says that more may exist when Outline returns more than the limit", async () => {
+    const result = await search({ "/api/documents.search_titles": page(docs(3)) }, { query: "a", title_only: true, limit: 2 });
+    expect(result.text.split("\n")[0]).toBe("Showing 1-3. More may exist: use offset=3.");
   });
 
   it("explains an offset past the end", async () => {
