@@ -91,20 +91,23 @@ function collectionLine(collection: OutlineCollection, context: ToolContext): st
   return [`[${shortId(collection)}] ${displayTitle(collection.name)}`, ...marks, ...(description ? [`about: ${description}`] : [])].join(" | ");
 }
 
+/** The largest collection whose empty documents are looked up: one documents.list page in the overview, three for one collection. */
+const EMPTY_LOOKUP_OVERVIEW = 100;
+const EMPTY_LOOKUP_ONE = MAX_NODES;
+
 /**
  * The ids of the published documents of a collection that have no text, so that the tree can mark them "(empty)".
- * documents.list returns the text of each document, 100 per call. A large collection is not read: it returns undefined, and the tree has no marks.
+ * documents.list returns the text of each document, 100 per call, and Outline allows 100 such calls per minute.
+ * A collection with more than `max` documents is not read: it returns undefined, and the tree has no marks.
  */
-async function emptyDocuments(collectionId: string, total: number, context: ToolContext): Promise<Set<string> | undefined> {
-  if (total === 0 || total > MAX_NODES) {
+async function emptyDocuments(collectionId: string, total: number, max: number, context: ToolContext): Promise<Set<string> | undefined> {
+  if (total === 0 || total > max) {
     return undefined;
   }
   try {
-    const documents = await context.client.list<{ id: string; text?: string }>("documents.list", { filters: [{ field: "collectionId", operator: "eq", value: collectionId }] }, MAX_NODES);
-    if (documents.some((document) => typeof document.text !== "string")) {
-      return undefined;
-    }
-    return new Set(documents.filter((document) => document.text!.trim() === "").map((document) => document.id));
+    const documents = await context.client.list<{ id: string; text?: string }>("documents.list", { filters: [{ field: "collectionId", operator: "eq", value: collectionId }] }, max);
+    // A document without the text field gets no mark.
+    return new Set(documents.filter((document) => typeof document.text === "string" && document.text.trim() === "").map((document) => document.id));
   } catch {
     // The marks are extra information: a failed lookup must not lose the tree.
     return undefined;
@@ -157,7 +160,7 @@ async function listCollections(depth: number | undefined, context: ToolContext):
           return undefined;
         }
         left -= visibleNodes(result.value, depth);
-        return emptyDocuments(batch[index]!.id, countNodes(result.value), context);
+        return emptyDocuments(batch[index]!.id, countNodes(result.value), EMPTY_LOOKUP_OVERVIEW, context);
       }),
     );
     batch.forEach((collection, index) => {
@@ -196,7 +199,7 @@ async function showCollection(collection: OutlineCollection, depth: number, cont
   if (total === 0) {
     return `${header}\nNo published documents. ${NOT_IN_TREE} For drafts and archived documents use search_documents with status.`;
   }
-  const rendered = renderTree(tree, depth, { left: MAX_NODES }, 0, await emptyDocuments(collection.id, total, context));
+  const rendered = renderTree(tree, depth, { left: MAX_NODES }, 0, await emptyDocuments(collection.id, total, EMPTY_LOOKUP_ONE, context));
   return [header, `${plural(total, "published document")}, ${levels(depth, rendered.collapsed)}:`, ...rendered.lines, ...(rendered.truncated ? ["", truncatedNote(depth, "one")] : [])].join("\n");
 }
 
@@ -238,7 +241,7 @@ async function showDocument(reference: string, depth: number, context: ToolConte
   }
   const location = [...(collection ? [collection.name] : []), ...found.ancestors].map(displayTitle).join(" › ");
   const children = found.node.children ?? [];
-  const empty = children.length > 0 ? await emptyDocuments(document.collectionId, countNodes(tree), context) : undefined;
+  const empty = children.length > 0 ? await emptyDocuments(document.collectionId, countNodes(tree), EMPTY_LOOKUP_ONE, context) : undefined;
   const header = `[${shortId(found.node)}] ${displayTitle(found.node.title)}${typeof document.text === "string" && document.text.trim() === "" ? " (empty)" : ""}${location ? ` (in: ${location})` : ""}`;
   if (children.length === 0) {
     return `${header}\nNo documents below this document.`;

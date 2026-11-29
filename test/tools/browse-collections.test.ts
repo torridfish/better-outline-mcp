@@ -131,12 +131,35 @@ describe("browse_collections with a collection", () => {
     expect(paths(overview).filter((path) => path === "documents.list")).toHaveLength(1);
   });
 
-  it("shows no marks when documents.list has no text or fails", async () => {
-    for (const route of [() => jsonResponse(200, { data: [{ id: ids.guitar }], pagination: { total: 1 } }), () => jsonResponse(500, { error: "x", message: "boom" })]) {
-      const result = await browse({ collection: "D2vpoD4pxc" }, { "/api/documents.list": route });
-      expect(result.isError).toBe(false);
-      expect(result.text).not.toContain("(empty)");
-    }
+  it("shows no marks when documents.list fails, and no mark for a document without the text field", async () => {
+    const failed = await browse({ collection: "D2vpoD4pxc" }, { "/api/documents.list": () => jsonResponse(500, { error: "x", message: "boom" }) });
+    expect(failed.isError).toBe(false);
+    expect(failed.text).not.toContain("(empty)");
+    const partial = await browse({ collection: "D2vpoD4pxc" }, { "/api/documents.list": () => jsonResponse(200, { data: [{ id: ids.guitar }, { id: ids.note, text: "" }], pagination: { total: 2 } }) });
+    expect(partial.text).toContain("- [mKdTAojAQw] guitar\n  - [xx1Ea07nhJ] note (empty)");
+  });
+
+  it("reads up to 3 pages for one collection, and skips a larger collection", async () => {
+    const offsets: number[] = [];
+    const pages = (body: { offset: number; limit: number }) => {
+      offsets.push(body.offset);
+      const ids = Array.from({ length: Math.min(body.limit, 250 - body.offset) }, (_, i) => ({ id: `id-${body.offset + i}`, text: body.offset + i === 249 ? "" : "x" }));
+      return jsonResponse(200, { data: ids, pagination: { total: 250 } });
+    };
+    const flat = (count: number) => Array.from({ length: count }, (_, i) => ({ id: `id-${i}`, url: `/doc/d-${String(i).padStart(10, "A")}`, title: `doc ${i}`, children: [] }));
+    const result = await browse({ collection: "D2vpoD4pxc" }, { "/api/collections.documents": () => flat(250), "/api/documents.list": pages });
+    expect(offsets).toEqual([0, 100, 200]);
+    expect(result.text).toContain("doc 249 (empty)");
+
+    const large = await browse({ collection: "D2vpoD4pxc" }, { "/api/collections.documents": () => flat(MAX_NODES + 1), "/api/documents.list": pages });
+    expect(paths(large)).not.toContain("documents.list");
+  });
+
+  it("looks up only collections of up to 100 documents in the overview", async () => {
+    const flat = (count: number) => Array.from({ length: count }, (_, i) => ({ id: `id-${i}`, url: "", title: `doc ${i}`, children: [] }));
+    const result = await browse({ depth: 1 }, { "/api/collections.documents": (body: { id: string }) => (body.id === ids.music ? flat(101) : flat(100)) });
+    // music has 101 documents and is skipped; school has 100 and is looked up.
+    expect(result.calls.filter((call) => call.url.endsWith("/api/documents.list"))).toHaveLength(1);
   });
 
   it("says that all levels are shown when nothing is hidden", async () => {
@@ -343,8 +366,8 @@ describe("browse_collections output limit", () => {
     );
     // The first batch of 4 is read. c0 uses 299 lines, c1 the last line, c2 and c3 are counted, and no later tree is read.
     expect(paths(result).filter((path) => path === "collections.documents")).toHaveLength(4);
-    // Empty documents are looked up only for the collections that the output shows: c0 and c1.
-    expect(paths(result).filter((path) => path === "documents.list")).toHaveLength(2);
+    // Empty documents are looked up only for the collections that the output shows (c0 and c1), and c0 has more than 100.
+    expect(result.calls.filter((call) => call.url.endsWith("/api/documents.list")).map((call) => (call.body as { filters: Array<{ value: string }> }).filters[0]!.value)).toEqual(["c-1"]);
     expect(result.text).toContain("[Collection1] c1 | 7 published documents\n  - [AAAAAAAAA0] doc 0\n\n");
     expect(result.text).toContain("[Collection2] c2 | 7 published documents\n  (not shown: give collection to see them)");
     expect(result.text).toContain("[Collection9] c9\n  (not shown: give collection to see it)");
