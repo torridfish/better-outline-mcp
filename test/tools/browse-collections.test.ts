@@ -127,6 +127,14 @@ describe("browse_collections with a collection", () => {
     expect(large.text).toContain("- [m0] m0\n  - [n0] n0 (+4 below)");
   });
 
+  it("names the real number of shown documents when long titles stop the overview", async () => {
+    const long = (prefix: string) => Array.from({ length: 150 }, (_, i) => ({ id: `${prefix}-${i}`, url: `/doc/d-${prefix}${String(i).padStart(9, "A")}`, title: "長".repeat(100), children: [] }));
+    const result = await browse({ depth: 1 }, { "/api/collections.documents": (body: { id: string }) => long(body.id.slice(0, 4)) });
+    const shown = result.text.split("\n").filter((line) => line.startsWith("  - [")).length;
+    expect(shown).toBeLessThan(MAX_NODES);
+    expect(result.text.split("\n").at(-1)).toBe(`Output stopped after ${shown} documents (the output limit). Give collection to see one collection.`);
+  });
+
   it("stops before the output limit when long titles fill it, and says how many documents it shows", async () => {
     // 250 titles of 100 CJK characters cost about 100,000 units, more than OUTPUT_UNITS.
     const long = Array.from({ length: 250 }, (_, i) => ({ id: `id-${i}`, url: `/doc/d-${String(i).padStart(10, "A")}`, title: "長".repeat(100), children: [] }));

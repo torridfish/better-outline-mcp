@@ -181,6 +181,7 @@ async function listCollections(depth: number | undefined, context: ToolContext):
 
   const budget = treeBudget();
   const blocks: string[] = [];
+  let shown = 0;
   let truncated = false;
   // Trees are read in small batches, and reading stops when the output is full:
   // a workspace with many collections must not cause one call per collection.
@@ -223,11 +224,12 @@ async function listCollections(depth: number | undefined, context: ToolContext):
         return;
       }
       const rendered = renderTree(tree, depth, budget, 1, empty);
+      shown += rendered.lines.length;
       truncated ||= rendered.truncated;
       blocks.push([header, ...rendered.lines].join("\n"));
     });
   }
-  return [`${plural(collections.length, "collection")}, top ${plural(depth, "level")} of each:`, "", blocks.join("\n\n"), ...(truncated ? ["", truncatedNote(depth, "all", MAX_NODES - budget.left)] : [])].join("\n");
+  return [`${plural(collections.length, "collection")}, top ${plural(depth, "level")} of each:`, "", blocks.join("\n\n"), ...(truncated ? ["", truncatedNote(depth, "all", shown)] : [])].join("\n");
 }
 
 async function showCollection(collection: OutlineCollection, givenDepth: number | undefined, context: ToolContext): Promise<string> {

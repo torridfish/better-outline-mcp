@@ -4,7 +4,7 @@ import { prosemirrorToMarkdown } from "../outline/prosemirror-markdown.js";
 import type { ProsemirrorNode } from "../outline/prosemirror.js";
 import type { OutlineUserRef } from "../outline/types.js";
 import { shortId } from "../outline/workspace.js";
-import { displayTitle, isoDate, plural } from "./format.js";
+import { displayTitle, isoDate, OUTPUT_UNITS, plural, textCost } from "./format.js";
 import { guarded, ok, ToolInputError } from "./result.js";
 import type { ToolContext, ToolRegistrar } from "./types.js";
 
@@ -60,12 +60,30 @@ async function showTemplate(reference: string, context: ToolContext): Promise<st
   const id = parseReference("template", reference);
   const template = (await context.client.post<OutlineTemplate>("templates.info", { id })).data;
   const [line, content] = await Promise.all([templateLine(template, context), templateMarkdown(template, context)]);
+  const body = withinBudget(content.markdown);
   return [
     line,
     `To use it: create_document with template set to this id.${content.exact ? "" : " The content below is converted from the stored format and can differ in details."}`,
     "---",
-    content.markdown || "(the template is empty)",
+    body.text || "(the template is empty)",
+    ...(body.cut ? ["", `(The template is longer than the output limit: lines 1-${body.shown} of ${body.total} are shown. To read the rest, create a document from it and use read_document.)`] : []),
   ].join("\n");
+}
+
+/** The lines of a text that fit into the output budget, with a reserve for the header lines. */
+function withinBudget(text: string): { text: string; cut: boolean; shown: number; total: number } {
+  const lines = text.split("\n");
+  let left = OUTPUT_UNITS - 2_000;
+  let shown = 0;
+  for (const line of lines) {
+    const cost = textCost(line) + 1;
+    if (cost > left) {
+      break;
+    }
+    left -= cost;
+    shown += 1;
+  }
+  return { text: lines.slice(0, shown).join("\n"), cut: shown < lines.length, shown, total: lines.length };
 }
 
 async function listTemplates(input: Input, context: ToolContext): Promise<string> {

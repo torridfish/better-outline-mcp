@@ -88,6 +88,18 @@ describe("list_templates content", () => {
     );
   });
 
+  it("shows a long template only up to the output limit, and says how to read the rest", async () => {
+    // 2,000 lines of 30 CJK characters cost about 242,000 units.
+    const long = Array.from({ length: 2000 }, (_, i) => `${i} ${"字".repeat(30)}`).join("\n");
+    const result = await run({ template: "Tmpl000001" }, { "/mcp": builtin(long) });
+    const note = result.text.split("\n").at(-1)!;
+    const shown = Number(/lines 1-(\d+) of 2000/.exec(note)?.[1]);
+    expect(shown).toBeGreaterThan(100);
+    expect(shown).toBeLessThan(2000);
+    expect(note).toBe(`(The template is longer than the output limit: lines 1-${shown} of 2000 are shown. To read the rest, create a document from it and use read_document.)`);
+    expect(result.text).toContain(`\n${shown - 1} ${"字".repeat(30)}\n\n(The template`);
+  });
+
   it("marks a draft and an empty template", async () => {
     const result = await run({ template: "Tmpl000002" }, { "/mcp": builtin("") });
     expect(result.text.split("\n")[0]).toBe("[Tmpl000002] Weekly | workspace | updated 2026-11-21 | draft");
