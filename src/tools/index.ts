@@ -1,4 +1,5 @@
 import { registerBrowseCollections } from "./browse-collections.js";
+import { registerEditDocument } from "./edit-document.js";
 import { registerListComments } from "./list-comments.js";
 import { registerListTemplates } from "./list-templates.js";
 import { registerListUsers } from "./list-users.js";
@@ -8,4 +9,4 @@ import { registerSearchDocuments } from "./search-documents.js";
 import type { ToolRegistrar } from "./types.js";
 
 /** All tools of this server, in the order that `tools/list` reports them. */
-export const toolRegistrars: ToolRegistrar[] = [registerSearchDocuments, registerBrowseCollections, registerReadDocument, registerListComments, registerReadHistory, registerListTemplates, registerListUsers];
+export const toolRegistrars: ToolRegistrar[] = [registerSearchDocuments, registerBrowseCollections, registerReadDocument, registerListComments, registerReadHistory, registerListTemplates, registerListUsers, registerEditDocument];
