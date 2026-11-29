@@ -38,8 +38,6 @@ Instead of full JSON objects and UUIDs, as the built-in Outline MCP server uses,
 | `archive_or_trash_document` | Archives a document or moves it to the trash, with a dry run |
 | `delete_collection` | Archives or deletes a collection, with a dry run that is on by default |
 
-No tool deletes a document permanently.
-
 For more details, please refer to [docs/interface-changes.md](docs/interface-changes.md).
 
 ## Use it with your own Outline

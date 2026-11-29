@@ -1,6 +1,6 @@
 # Changes from the built-in Outline MCP server
 
-This document compares the tools of better-outline-mcp with the MCP server that is built into Outline 1.13.0. It also lists the Outline behaviors that the tools handle, and how the tools were tested.
+This document describes the design of the better-outline-mcp tools, and how they map to the tools of the MCP server that is built into Outline 1.13.0.
 
 ## Why a new interface
 
@@ -49,37 +49,3 @@ The built-in server has 20 tools. better-outline-mcp has 15.
 | `delete_comment` | (none) | Not provided. Outline only marks a deleted comment as deleted in its database, but it has no API endpoint and no user interface to restore it, so a user cannot undo the deletion. Delete comments in Outline. |
 
 The built-in `outline://icons` resource is not provided. The `icon` parameter of `manage_collection` names some valid icons and recommends an emoji.
-
-## Outline behaviors that the tools handle
-
-The tools were tested against a real Outline 1.13.0 instance. These behaviors of Outline are handled in the tools, or stated in their output:
-
-- **Patch edits.** Outline replaces only the first match of a patch, and it saves some markdown in its own form (for example `*` for bullets). `edit_document` finds each occurrence in the saved text, makes each patch unique with context, and stops when Outline saves a replacement unchanged.
-- **Append and prepend.** Outline joins appended text with the last paragraph unless the text starts with a blank line. The tools add the blank line.
-- **Drafts.** Outline ignores a new collection for a draft that already has one, so `organize_document` moves a draft before it publishes it.
-- **Move positions.** Outline counts the position before it removes the document from its old place. `organize_document` corrects the position within the same parent.
-- **Trash.** A restore of a trashed document does not restore the documents below it. The trash result lists them in the order to restore. Outline deletes trashed documents permanently after 30 days, and the tools say so.
-- **Archive.** Archiving a document also archives the drafts below it. Moving a document to the trash leaves the drafts below it as drafts.
-- **Drafts of other users.** Outline shows each user only their own drafts. The dry run of `delete_collection` says that drafts of other users are not counted but are affected.
-- **Uploads from a URL.** When Outline cannot download a URL, it creates an empty attachment and reports success. `upload_attachment` reports an error and deletes the empty attachment.
-
-## Authentication and routing
-
-- The server replaces the `/mcp` path of the Outline instance. Outline stays the OAuth authorization server, so the sign-in does not change.
-- Each request carries the user's Outline token. The server checks it with `auth.info` and uses it for all API calls, so each user keeps their own permissions. The server stores no credentials.
-- The workspace setting that turns off external MCP clients applies to this server too. The built-in server answers 404 in this case; this server answers 403 with a message, so that a client does not report a missing endpoint.
-- The MCP guidance of the workspace admins is added to the server instructions, as the built-in server does.
-
-## Testing
-
-- **Unit tests:** 824 tests with a fake Outline (`npm test`).
-- **Live tests:** tests against a real Outline instance (`npm run test:live`). Tests that write use only documents titled `better-outline-mcp live test: ...` in the personal collection, and move them to the trash.
-- **Reviews:** each tool was reviewed by a second model (Gemini 4 Neon, then GLM-5.3-Flash) before the next tool was written. The findings were fixed and checked again.
-- **Agent trials:** an agent that had no instructions about the tools summarized a workspace of 80 documents. The results changed the tools:
-
-| Trial | Model | Calls | Change that followed |
-|---|---|---|---|
-| 1 | Claude | 16 (7 to find empty pages) | Mark empty documents in the tree |
-| 2 | Claude | 17 (0 to find empty pages) | Show link labels in headings, accept shortened section names |
-| 3 | GLM-5.3-Flash | 20 (19 to open tree branches) | Show all levels of a small tree, and point to the overview |
-| 4 | GLM-5.3-Flash | 5 | (none) |
