@@ -28,4 +28,15 @@ describe.skipIf(!liveEnabled)("upload_attachment against a real Outline", () => 
       await doc.trash();
     }
   });
+
+  it("reports a URL that Outline cannot download as an error", async () => {
+    const doc = await createTestDocument("upload 404", "No file.");
+    try {
+      const uploaded = await liveTool("upload_attachment", { document: doc.urlId, url: "https://example.com/better-outline-mcp-missing-file.pdf" });
+      expect(uploaded.isError, uploaded.text).toBe(true);
+      expect(uploaded.text).toContain("could not download");
+    } finally {
+      await doc.trash();
+    }
+  });
 });

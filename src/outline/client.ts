@@ -1,5 +1,8 @@
 import type { Config } from "../config.js";
 
+/** Time limit for the upload of a file to the storage. */
+const UPLOAD_TIMEOUT_MS = 120_000;
+
 export interface Pagination {
   limit: number;
   offset: number;
@@ -188,8 +191,8 @@ export class OutlineClient {
     }
   }
 
-  private requestSignal(): AbortSignal {
-    return this.signal ? AbortSignal.any([this.signal, AbortSignal.timeout(this.timeoutMs)]) : AbortSignal.timeout(this.timeoutMs);
+  private requestSignal(timeoutMs = this.timeoutMs): AbortSignal {
+    return this.signal ? AbortSignal.any([this.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
   }
 
   /**
@@ -374,36 +377,44 @@ export class OutlineClient {
     const address = onOutline ? `${this.config.internalUrl}${target.pathname}${target.search}` : target.href;
     const headers = onOutline ? OutlineClient.forwardingHeaders(this.config) : {};
     const bytes = new Uint8Array(file.bytes);
+    // A large file on a slow link can take longer than an API call.
+    const signal = this.requestSignal(Math.max(this.timeoutMs, UPLOAD_TIMEOUT_MS));
 
-    let response: Response;
-    if (upload.mode === "post") {
-      const form = new FormData();
-      for (const [key, value] of Object.entries(upload.form)) {
-        form.append(key, value);
+    try {
+      let response: Response;
+      if (upload.mode === "post") {
+        const form = new FormData();
+        for (const [key, value] of Object.entries(upload.form)) {
+          form.append(key, value);
+        }
+        // The file is the last field: S3 ignores fields after it.
+        form.append("file", new Blob([bytes], { type: file.contentType }), file.name);
+        response = await this.fetchImpl(address, { method: "POST", headers, body: form, redirect: "manual", signal });
+      } else {
+        response = await this.fetchImpl(address, {
+          method: "PUT",
+          headers: { ...headers, ...(upload.headers ?? {}), "content-type": file.contentType },
+          body: bytes,
+          redirect: "manual",
+          signal,
+        });
       }
-      // The file is the last field: S3 ignores fields after it.
-      form.append("file", new Blob([bytes], { type: file.contentType }), file.name);
-      response = await this.fetchImpl(address, { method: "POST", headers, body: form, redirect: "manual", signal: this.requestSignal() });
-    } else {
-      response = await this.fetchImpl(address, {
-        method: "PUT",
-        headers: { ...headers, ...(upload.headers ?? {}), "content-type": file.contentType },
-        body: bytes,
-        redirect: "manual",
-        signal: this.requestSignal(),
-      });
-    }
-    if (!response.ok) {
-      const text = await response.text().catch(() => "");
-      let message = `The upload answered HTTP ${response.status}`;
-      try {
-        message = (JSON.parse(text) as { message?: string }).message ?? message;
-      } catch {
-        // Not JSON, for example an XML error of the storage service.
+      if (!response.ok) {
+        const text = await response.text().catch(() => "");
+        let message = `The upload answered HTTP ${response.status}`;
+        try {
+          message = (JSON.parse(text) as { message?: string }).message ?? message;
+        } catch {
+          // Not JSON, for example an XML error of the storage service.
+        }
+        throw new OutlineApiError("upload", response.status, `http_${response.status}`, message);
       }
-      throw new OutlineApiError("upload", response.status, `http_${response.status}`, message);
+      await response.body?.cancel();
+    } catch (error) {
+      // attachments.create already saved the attachment record. Remove it, so that no unused record stays.
+      await this.post("attachments.delete", { id: upload.attachment.id }).catch(() => undefined);
+      throw error;
     }
-    await response.body?.cancel();
     return { ...upload.attachment, size: file.bytes.byteLength };
   }
 

@@ -42,7 +42,9 @@ interface UploadedAttachment {
 
 function markdownFor(attachment: UploadedAttachment): string {
   const url = `/api/attachments.redirect?id=${attachment.id}`;
-  return attachment.contentType.startsWith("image/") ? `![${attachment.name}](${url})` : `[${attachment.name} ${attachment.size}](${url})`;
+  // A bracket or a line break in the name would end the link text early. The stored name does not change.
+  const label = attachment.name.replace(/\[/g, "(").replace(/\]/g, ")").replace(/\s+/g, " ").trim();
+  return attachment.contentType.startsWith("image/") ? `![${label}](${url})` : `[${label} ${attachment.size}](${url})`;
 }
 
 async function upload(input: Input, context: ToolContext): Promise<string> {
@@ -65,7 +67,14 @@ async function upload(input: Input, context: ToolContext): Promise<string> {
 
   let attachment: UploadedAttachment;
   if (url) {
-    attachment = (await context.client.post<UploadedAttachment>("attachments.createFromUrl", { url, documentId: document.id })).data;
+    const created = (await context.client.post<UploadedAttachment>("attachments.createFromUrl", { url, documentId: document.id })).data;
+    // Outline sends the size as a string, because the column is a BIGINT.
+    attachment = { ...created, size: Number(created.size) };
+    if (!(attachment.size > 0)) {
+      // Outline answers with an empty attachment when it cannot download the URL.
+      await context.client.post("attachments.delete", { id: attachment.id }).catch(() => undefined);
+      throw new ToolInputError(`Outline could not download "${url}" (it got 0 bytes). Check that the URL is public and points at the file itself, not at a page. Or give the file as data.`);
+    }
   } else {
     if (!input.name?.trim()) {
       throw new ToolInputError('data needs name, the file name with extension (for example "chart.png").');

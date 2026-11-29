@@ -81,6 +81,25 @@ describe("upload_attachment", () => {
     const result = await run({ data: png.toString("base64"), name: "a.png" }, { ...routes, "/api/files.create": () => jsonResponse(400, { error: "validation_error", message: "The uploaded file exceeds the declared size" }) });
     expect(result.isError).toBe(true);
     expect(result.text).toContain("The uploaded file exceeds the declared size");
+    // The record that attachments.create saved is removed.
+    expect(result.calls.find((call) => call.url.endsWith("/api/attachments.delete"))?.body).toEqual({ id: "att-1" });
+  });
+
+  it("reports a URL that Outline could not download, and removes the empty attachment", async () => {
+    const { routes } = storage();
+    const result = await run(
+      { url: "https://example.com/missing.pdf" },
+      { ...routes, "/api/attachments.createFromUrl": () => ({ id: "att-3", name: "missing.pdf", size: "0", contentType: "application/octet-stream" }), "/api/attachments.delete": () => ({ success: true }) },
+    );
+    expect(result.isError).toBe(true);
+    expect(result.text).toBe('Outline could not download "https://example.com/missing.pdf" (it got 0 bytes). Check that the URL is public and points at the file itself, not at a page. Or give the file as data.');
+    expect(result.calls.find((call) => call.url.endsWith("/api/attachments.delete"))?.body).toEqual({ id: "att-3" });
+  });
+
+  it("keeps brackets and line breaks of the name out of the link text", async () => {
+    const { routes } = storage();
+    const result = await run({ data: png.toString("base64"), name: "a]b [x]\nc.pdf" }, routes);
+    expect(result.text).toContain("[a)b (x) c.pdf 8](/api/attachments.redirect?id=att-1)");
   });
 
   it.each([

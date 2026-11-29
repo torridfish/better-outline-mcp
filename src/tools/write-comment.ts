@@ -8,10 +8,11 @@ import type { OutlineDocument } from "../outline/types.js";
 import { resolveMentions } from "./mentions.js";
 import { guarded, ok, ToolInputError } from "./result.js";
 
+import type { ToolContext, ToolRegistrar } from "./types.js";
+
 /** Outline refuses comments longer than this. */
 const MAX_COMMENT_CHARS = 10_000;
 const oneLine = (text: string) => truncate(text.replace(/\s+/g, " ").trim(), 80);
-import type { ToolContext, ToolRegistrar } from "./types.js";
 
 const inputSchema = z.object({
   action: z
