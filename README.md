@@ -5,11 +5,11 @@ A Model Context Protocol (MCP) server for [Outline](https://www.getoutline.com),
 ## How it works
 
 ```mermaid
-flowchart LR
+flowchart TB
     client["#nbsp;MCP client#nbsp;"] --> proxy["#nbsp;Reverse proxy#nbsp;"]
-    proxy -- "/mcp and its<br>OAuth metadata" --> server["#nbsp;#nbsp;better-outline-mcp#nbsp;#nbsp;"]
+    proxy -- "/mcp and its OAuth metadata" --> server["#nbsp;better-outline-mcp#nbsp;"]
     proxy -- "all other paths" --> outline["#nbsp;Outline#nbsp;"]
-    server -- "Outline API with<br>the user's token" --> outline
+    server -- "Outline API with the user's token" --> outline
 ```
 
 - The server runs next to a self-hosted Outline instance and serves its `/mcp` path instead of the built-in Outline MCP server. Outline itself does not change.
