@@ -49,11 +49,16 @@ async function impact(document: OutlineDocument, action: Input["action"], contex
       limit: 1,
       offset: 0,
     })
-    .then((response) => response.pagination?.total ?? response.data.length)
-    .catch(() => 0);
-  if (drafts > 0) {
-    const of = drafts === 1 ? "1 of your drafts is" : `${drafts} of your drafts are`;
-    notes.push(action === "archive" ? `${of} directly below it and ${drafts === 1 ? "is" : "are"} archived with it.` : `${of} directly below it. Outline does not move drafts to the trash with it, so they stay drafts.`);
+    .then((response): number | undefined => response.pagination?.total ?? response.data.length)
+    .catch(() => undefined);
+  if (drafts === undefined || drafts > 0) {
+    const of = drafts === undefined ? "An unknown number of your drafts (the count failed) are" : drafts === 1 ? "1 of your drafts is" : `${drafts} of your drafts are`;
+    const are = drafts === 1 ? "is" : "are";
+    notes.push(
+      action === "archive"
+        ? `${of} directly below it and ${are} archived with it. Drafts deeper below it are archived too.`
+        : `${of} directly below it. Outline does not move drafts to the trash with it, so they stay drafts.`,
+    );
   }
   const links = await context.client
     .post<OutlineDocument[]>("documents.list", { backlinkDocumentId: document.id, limit: 5, offset: 0 })
@@ -61,7 +66,7 @@ async function impact(document: OutlineDocument, action: Input["action"], contex
     .catch(() => undefined);
   if (links && links.total > 0) {
     const examples = links.examples.map((linking) => `[${shortId(linking)}] ${displayTitle(linking.title)}`).join(", ");
-    notes.push(`${plural(links.total, "published document")} ${links.total === 1 ? "links" : "link"} to it: ${examples}${links.total > links.examples.length ? ", …" : ""}. Those links will lead to an archived or deleted document.`);
+    notes.push(`${plural(links.total, "published document")} that ${links.total === 1 ? "is" : "are"} not archived ${links.total === 1 ? "links" : "link"} to it: ${examples}${links.total > links.examples.length ? ", …" : ""}. Those links will lead to an archived or deleted document.`);
   }
   return { notes, below };
 }

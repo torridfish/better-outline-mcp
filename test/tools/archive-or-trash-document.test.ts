@@ -44,7 +44,7 @@ describe("archive_or_trash_document", () => {
       [
         "Dry run: nothing was changed. Archiving [mKdTAojAQw] guitar also affects:",
         "- 2 published documents below it go with it.",
-        "- 3 published documents link to it: [Linker0001] index, …. Those links will lead to an archived or deleted document.",
+        "- 3 published documents that are not archived link to it: [Linker0001] index, …. Those links will lead to an archived or deleted document.",
       ].join("\n"),
     );
     expect(calls).toHaveLength(0);
@@ -87,7 +87,7 @@ describe("archive_or_trash_document", () => {
         return jsonResponse(200, { data: [], pagination: { total: 2 } });
       },
     };
-    expect((await run({ action: "archive", dry_run: true }, guitar, drafts).result).text).toContain("- 2 of your drafts are directly below it and are archived with it.");
+    expect((await run({ action: "archive", dry_run: true }, guitar, drafts).result).text).toContain("- 2 of your drafts are directly below it and are archived with it. Drafts deeper below it are archived too.");
     expect((await run({ action: "trash", dry_run: true }, guitar, drafts).result).text).toContain("- 2 of your drafts are directly below it. Outline does not move drafts to the trash with it, so they stay drafts.");
   });
 
@@ -107,8 +107,10 @@ describe("archive_or_trash_document", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("still works when the backlink lookup fails", async () => {
+  it("still works when the lookups fail, and says that the draft count is unknown", async () => {
     const { result } = run({ action: "archive", dry_run: true }, guitar, { "/api/documents.list": () => jsonResponse(500, { error: "x", message: "boom" }) });
-    expect((await result).text).toBe("Dry run: nothing was changed. Archiving [mKdTAojAQw] guitar also affects:\n- 2 published documents below it go with it.");
+    expect((await result).text).toBe(
+      "Dry run: nothing was changed. Archiving [mKdTAojAQw] guitar also affects:\n- 2 published documents below it go with it.\n- An unknown number of your drafts (the count failed) are directly below it and are archived with it. Drafts deeper below it are archived too.",
+    );
   });
 });

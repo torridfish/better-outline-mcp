@@ -92,7 +92,7 @@ describe("upload_attachment", () => {
       { ...routes, "/api/attachments.createFromUrl": () => ({ id: "att-3", name: "missing.pdf", size: "0", contentType: "application/octet-stream" }), "/api/attachments.delete": () => ({ success: true }) },
     );
     expect(result.isError).toBe(true);
-    expect(result.text).toBe('Outline could not download "https://example.com/missing.pdf" (it got 0 bytes). Check that the URL is public and points at the file itself, not at a page. Or give the file as data.');
+    expect(result.text).toBe('Outline got 0 bytes from "https://example.com/missing.pdf": it could not download it, or the file is empty. Check that the URL is public and points at the file itself, not at a page. Or give the file as data.');
     expect(result.calls.find((call) => call.url.endsWith("/api/attachments.delete"))?.body).toEqual({ id: "att-3" });
   });
 

@@ -73,7 +73,7 @@ async function upload(input: Input, context: ToolContext): Promise<string> {
     if (!(attachment.size > 0)) {
       // Outline answers with an empty attachment when it cannot download the URL.
       await context.client.post("attachments.delete", { id: attachment.id }).catch(() => undefined);
-      throw new ToolInputError(`Outline could not download "${url}" (it got 0 bytes). Check that the URL is public and points at the file itself, not at a page. Or give the file as data.`);
+      throw new ToolInputError(`Outline got 0 bytes from "${url}": it could not download it, or the file is empty. Check that the URL is public and points at the file itself, not at a page. Or give the file as data.`);
     }
   } else {
     if (!input.name?.trim()) {

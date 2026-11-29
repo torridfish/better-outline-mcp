@@ -34,7 +34,7 @@ describe.skipIf(!liveEnabled)("upload_attachment against a real Outline", () => 
     try {
       const uploaded = await liveTool("upload_attachment", { document: doc.urlId, url: "https://example.com/better-outline-mcp-missing-file.pdf" });
       expect(uploaded.isError, uploaded.text).toBe(true);
-      expect(uploaded.text).toContain("could not download");
+      expect(uploaded.text).toContain("could not download it");
     } finally {
       await doc.trash();
     }
