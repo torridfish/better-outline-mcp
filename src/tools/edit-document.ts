@@ -81,9 +81,10 @@ export function uniqueContext(text: string, start: number, end: number): { from:
   const isFirst = (from: number, to: number) => text.indexOf(text.slice(from, to)) === from;
   let from = start;
   let to = end;
-  const blockStart = Math.max(0, text.lastIndexOf("\n\n", start - 1) + 2);
-  const blockEndAt = text.indexOf("\n\n", end);
-  const blockEnd = blockEndAt < 0 ? text.length : blockEndAt;
+  const previousBreak = text.lastIndexOf("\n\n", start - 1);
+  const blockStart = previousBreak < 0 ? 0 : Math.min(start, previousBreak + 2);
+  const nextBreak = text.indexOf("\n\n", end);
+  const blockEnd = nextBreak < 0 ? text.length : Math.max(end, nextBreak);
 
   if (!isFirst(from, to)) {
     let found = false;
@@ -107,30 +108,19 @@ export function uniqueContext(text: string, start: number, end: number): { from:
       to = blockEnd;
       found = true;
     }
-    // 4. The same block text occurs earlier: the range must reach into a neighbor block. Grow to the left as
-    //    little as needed, with doubling steps first and then one character at a time, so that it stays fast.
+    // 4. The same block text occurs earlier: the range must reach into neighbor blocks. A longer range that is
+    //    the first occurrence stays the first occurrence when it grows, so the smallest growth to each side is
+    //    found with doubling steps and a binary search. The side that adds less text wins.
     if (!found) {
-      let step = 1;
-      while (blockStart - step > 0 && !isFirst(blockStart - step, blockEnd)) {
-        step *= 2;
-      }
-      let low = Math.max(0, blockStart - step);
-      if (isFirst(low, blockEnd)) {
-        // Narrow down between the last failing and the first working start.
-        let high = blockStart - Math.floor(step / 2);
-        while (high - low > 1) {
-          const middle = Math.floor((low + high) / 2);
-          if (isFirst(middle, blockEnd)) {
-            low = middle;
-          } else {
-            high = middle;
-          }
-        }
-        from = low;
-        to = blockEnd;
+      const left = smallestGrowth((step) => isFirst(blockStart - step, blockEnd), blockStart);
+      const right = smallestGrowth((step) => isFirst(blockStart, blockEnd + step), text.length - blockEnd);
+      if (right !== undefined && (left === undefined || right < left)) {
+        from = blockStart;
+        to = blockEnd + right;
       } else {
-        from = 0;
-        to = text.length;
+        // Growing to the start of the text always works: nothing occurs before position 0.
+        from = blockStart - (left ?? blockStart);
+        to = blockEnd;
       }
     }
   }
@@ -143,7 +133,29 @@ export function uniqueContext(text: string, start: number, end: number): { from:
   while (isSpace(text[to - 1]) && to < text.length && text[to] !== "\n") {
     to++;
   }
-  return { from, to, crossesBlocks: text.slice(from, to).includes("\n\n") && !text.slice(start, end).includes("\n\n") };
+  return { from, to, crossesBlocks: from < blockStart || to > blockEnd };
+}
+
+/** The smallest step in [1, max] for which `works` is true, when `works` stays true for larger steps. */
+function smallestGrowth(works: (step: number) => boolean, max: number): number | undefined {
+  if (max < 1 || !works(max)) {
+    return undefined;
+  }
+  let high = 1;
+  while (high < max && !works(high)) {
+    high = Math.min(max, high * 2);
+  }
+  let low = Math.floor(high / 2);
+  // works(low) is false (or low is 0), works(high) is true.
+  while (high - low > 1) {
+    const middle = Math.floor((low + high) / 2);
+    if (works(middle)) {
+      high = middle;
+    } else {
+      low = middle;
+    }
+  }
+  return high;
 }
 
 /** One call of Outline's patch mode: replace the first occurrence of findText with text. */
@@ -248,10 +260,13 @@ function checkInput(input: Input): Mode {
   return modes[0]!;
 }
 
-/** Whether a position of the text is inside a fenced code block. */
+const FENCE_LINE = /^ {0,3}(`{3,}|~{3,})/;
+
+/** Whether a position of the text is inside a fenced code block. A fence line itself does not count: text can be added before it. */
 function inCodeAt(text: string, position: number): boolean {
   const lines = splitLines(text);
-  return codeLines(lines)[lineOf(text, position) - 1] === true;
+  const index = lineOf(text, position) - 1;
+  return codeLines(lines)[index] === true && !FENCE_LINE.test(lines[index] ?? "");
 }
 
 class Stopped extends Error {}
@@ -279,10 +294,15 @@ async function edit(input: Input, context: ToolContext): Promise<{ text: string;
 
   // Mentions written as @[Name] become mention links, except in new text that goes into a code block.
   const cache: MentionCache = new Map();
+  // The text before each edit comes from the plain result of the earlier edits.
   const edits: Edit[] = [];
+  let planned_text = before;
   for (const item of input.edits ?? []) {
-    const position = before.indexOf(item.old_text);
-    edits.push({ ...item, new_text: await resolveMentions(item.new_text, context, cache, position >= 0 && inCodeAt(before, position)) });
+    const positions = occurrences(planned_text, item.old_text);
+    const inCode = positions.length > 0 && positions.every((position) => inCodeAt(planned_text, position));
+    const resolved = { ...item, new_text: await resolveMentions(item.new_text, context, cache, inCode) };
+    edits.push(resolved);
+    planned_text = item.replace_all ? planned_text.split(item.old_text).join(resolved.new_text) : planned_text.replace(item.old_text, () => resolved.new_text);
   }
   const content = mode === "append" || mode === "prepend" || mode === "replace_content" ? await resolveMentions(input[mode]!, context, cache) : undefined;
 
@@ -340,22 +360,24 @@ async function edit(input: Input, context: ToolContext): Promise<{ text: string;
         if (found.length === 0 || (found.length > 1 && !item.replace_all)) {
           throw new Stopped(`edit ${index + 1} no longer matches the saved text: old_text ${found.length === 0 ? "was not found" : `occurs ${found.length} times`}.`);
         }
-        let cursor = 0;
-        for (let count = 0; count < MAX_REPLACEMENTS; count++) {
-          const position = text.indexOf(item.old_text, cursor);
-          if (position < 0 || (!item.replace_all && count > 0)) {
-            break;
+        // Replace from the last occurrence to the first, each time in the text that Outline saved last. Text that a
+        // replacement adds (also an old_text inside new_text, and table padding that Outline changes) lies after the
+        // occurrences that are left, so the occurrences that are left are always the first `left` ones.
+        let left = item.replace_all ? found.length : 1;
+        while (left > 0) {
+          const now = occurrences(text, item.old_text);
+          if (now.length < left) {
+            throw new Stopped(`edit ${index + 1} no longer matches the saved text: ${plural(left, "occurrence")} of old_text should be left, but ${now.length} ${now.length === 1 ? "is" : "are"}.`);
           }
+          const position = now[left - 1]!;
           const { crossesBlocks, ...patch } = patchAt(text, position, item.old_text, item.new_text);
           await update({ editMode: "patch", ...patch });
           if (crossesBlocks) {
             crossed.push(lineOf(text, position));
           }
           applied++;
-          const saved = current.text ?? "";
-          // Continue after the replaced text. The change in length moves the end of the occurrence.
-          cursor = Math.max(position + 1, position + item.old_text.length + (saved.length - text.length));
-          text = saved;
+          left--;
+          text = current.text ?? "";
         }
       }
     } else if (mode === "title") {
@@ -399,7 +421,7 @@ async function edit(input: Input, context: ToolContext): Promise<{ text: string;
   }
   if (crossed.length > 0) {
     lines.push(
-      `The block at line ${crossed.join(", ")} has the same text as an earlier block, so Outline also rewrote the block before it: inline comments in that block can be lost.`,
+      `The block at line ${crossed.join(", ")} has the same text as an earlier block, so the change also reached into a neighbor block, which Outline rewrote: inline comments in that block can be lost.`,
     );
   }
   if (mode !== "title") {

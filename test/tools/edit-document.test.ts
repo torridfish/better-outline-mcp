@@ -214,8 +214,49 @@ describe("edit_document with text that Outline formats differently", () => {
     const fake = new FakeDocument("Intro one.\n\nsame line\n\nCommented block delta.\n\nsame line");
     const result = await edit(fake, { edits: [{ old_text: "same line", new_text: "same line (v2)", replace_all: true }] });
     expect(fake.doc.text).toBe("Intro one.\n\nsame line (v2)\n\nCommented block delta.\n\nsame line (v2)");
-    expect(fake.updates[1]!.findText).toBe("a.\n\nsame line");
-    expect(result.text).toContain("The block at line 7 has the same text as an earlier block, so Outline also rewrote the block before it");
+    // The last occurrence goes first; its block repeats an earlier block, so its context reaches into a neighbor.
+    expect(fake.updates[0]!.findText).toMatch(/\n\nsame line$|^same line\n\n/);
+    expect(fake.updates[1]!.findText).toBe("same line");
+    expect(result.text).toContain("The block at line 7 has the same text as an earlier block, so the change also reached into a neighbor block");
+  });
+});
+
+describe("edit_document replace_all against formatting changes", () => {
+  it("deletes adjacent occurrences", async () => {
+    const fake = new FakeDocument("foofoo bar foofoo");
+    const result = await edit(fake, { edits: [{ old_text: "foo", new_text: "", replace_all: true }] });
+    expect(result.isError, result.text).toBe(false);
+    expect(fake.doc.text).toBe(" bar ");
+    expect(fake.updates).toHaveLength(4);
+  });
+
+  /** Pads the cells of each table row to the width of the widest cell in its column, as Outline does. */
+  const padTables = (text: string) => {
+    const lines = text.split("\n");
+    const rows = lines.filter((line) => line.startsWith("|") && !/^\|[-| ]+\|$/.test(line)).map((line) => line.slice(1, -1).split("|").map((cell) => cell.trim()));
+    if (rows.length === 0) {
+      return text;
+    }
+    const widths = rows[0]!.map((_, column) => Math.max(...rows.map((row) => (row[column] ?? "").length)));
+    let index = 0;
+    return lines.map((line) => (line.startsWith("|") && !/^\|[-| ]+\|$/.test(line) ? `| ${rows[index++]!.map((cell, column) => cell.padEnd(widths[column]!)).join(" | ")} |` : line)).join("\n");
+  };
+
+  it("replaces each table cell once when the new text contains old_text and Outline pads the cells", async () => {
+    const fake = new FakeDocument(padTables("| ColumnOneHeading | Col2 |\n|---|---|\n| x | x |"));
+    fake.normalize = padTables;
+    const result = await edit(fake, { edits: [{ old_text: "x", new_text: "pre x", replace_all: true }] });
+    expect(result.isError, result.text).toBe(false);
+    expect(fake.updates).toHaveLength(2);
+    expect(fake.doc.text!.split("\n")[2]).toMatch(/^\| pre x +\| pre x \|$/);
+  });
+
+  it("replaces every occurrence when Outline shrinks the padding after the replaced text", async () => {
+    const fake = new FakeDocument(padTables("| ColumnOneHeading | Col2 |\n|---|---|\n| aaaa aaaa | b |"));
+    fake.normalize = padTables;
+    const result = await edit(fake, { edits: [{ old_text: "aaaa", new_text: "z", replace_all: true }] });
+    expect(result.isError, result.text).toBe(false);
+    expect(fake.doc.text!.split("\n")[2]).toMatch(/^\| z z +\| b +\|$/);
   });
 });
 
@@ -230,6 +271,27 @@ describe("uniqueContext", () => {
     expect(text.slice(range.from, range.to)).toBe("x A2");
     expect(range.crossesBlocks).toBe(false);
     expect(text.indexOf(text.slice(range.from, range.to))).toBe(range.from);
+  });
+
+  it("starts the block at position 0 when no blank line comes before", () => {
+    const range = uniqueContext("aXa", 2, 3);
+    expect(range.crossesBlocks).toBe(false);
+    expect("aXa".slice(range.from, range.to)).toBe("Xa");
+  });
+
+  it("reports crossing when old_text already spans blocks and the context reaches further", () => {
+    const text = "X\n\nA\n\nB\n\nY\n\nA\n\nB";
+    const start = text.lastIndexOf("A\n\nB");
+    const range = uniqueContext(text, start, text.length);
+    expect(text.indexOf(text.slice(range.from, range.to))).toBe(range.from);
+    expect(range.crossesBlocks).toBe(true);
+  });
+
+  it("reaches into the next block when that adds less than the earlier blocks", () => {
+    const text = "dup\n\ndup\n\ndup\n\ndup\n\nunique";
+    const start = text.lastIndexOf("dup");
+    const range = uniqueContext(text, start, start + 3);
+    expect(text.slice(range.from, range.to)).toBe("dup\n\nu");
   });
 
   it("crosses blocks only when the block occurs earlier, and stays fast on a long document", () => {

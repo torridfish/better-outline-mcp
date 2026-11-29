@@ -5,7 +5,8 @@ import type { OutlineDocument } from "../outline/types.js";
 import { shortId } from "../outline/workspace.js";
 import { displayTitle, plural } from "./format.js";
 import { resolveMentions, type MentionCache } from "./mentions.js";
-import { guarded, ToolInputError } from "./result.js";
+import { describeError, guarded, ToolInputError } from "./result.js";
+import { OutlineApiError } from "../outline/client.js";
 import type { ToolContext, ToolRegistrar } from "./types.js";
 
 /** Upper limit for the documents of one call. Outline allows 25 document creations per minute. */
@@ -17,13 +18,13 @@ interface Node {
   children?: Node[];
 }
 
-const childSchema: z.ZodType<Node> = z.lazy(() =>
-  z.object({
-    title: z.string().describe("The title."),
-    text: z.string().optional().describe("Markdown content."),
-    children: z.array(childSchema).optional().describe("Documents to create below this one."),
-  }),
-);
+// Three levels of children, written out: a recursive schema becomes a self-referencing $ref in tools/list,
+// which some clients and model APIs cannot read.
+const childTitle = z.string().optional().describe("The title. Can be omitted when text starts with a level 1 heading.");
+const childText = z.string().optional().describe("Markdown content.");
+const level3 = z.object({ title: childTitle, text: childText });
+const level2 = z.object({ title: childTitle, text: childText, children: z.array(level3).optional().describe("Documents below this one.") });
+const childSchema = z.object({ title: childTitle, text: childText, children: z.array(level2).optional().describe("Documents below this one.") });
 
 const inputSchema = z.object({
   title: z.string().optional().describe("The title. Can be omitted when text starts with a level 1 heading, or when template gives one."),
@@ -52,12 +53,14 @@ export function splitTitle(title: string | undefined, text: string | undefined):
   if (text === undefined) {
     return { title, text };
   }
-  const match = /^\s*# +(.+?)\s*#*\s*(?:\n|$)/.exec(text);
-  if (!match) {
+  // Blank lines, then a CommonMark ATX level 1 heading: up to 3 spaces, "#", a space or tab, optional closing #'s.
+  const match = /^(?:[ \t]*\r?\n)* {0,3}#[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*\r?(?:\n|$)/.exec(text);
+  const heading = match?.[1]?.trim();
+  if (!match || !heading || /^#+$/.test(heading)) {
     return { title, text };
   }
-  const heading = match[1]!.trim();
-  const rest = text.slice(match[0].length).replace(/^\s*\n/, "");
+  // Remove one blank line after the heading, not more.
+  const rest = text.slice(match[0].length).replace(/^[ \t]*\r?\n/, "");
   if (title === undefined || title.trim() === "") {
     return { title: heading, text: rest };
   }
@@ -86,6 +89,12 @@ async function create(input: Input, context: ToolContext): Promise<{ text: strin
   if (total > MAX_DOCUMENTS) {
     throw new ToolInputError(`This call would create ${total} documents; the limit is ${MAX_DOCUMENTS}. Create the rest with more calls, with parent set to a document that this call created.`);
   }
+  if (input.title !== undefined && input.title.trim() === "") {
+    throw new ToolInputError("title must not be empty. Omit it to take the title from a heading or a template.");
+  }
+  if (input.publish === false && (input.children?.length ?? 0) > 0) {
+    throw new ToolInputError("Outline does not allow documents below a draft. Create the documents published, or create each draft on its own.");
+  }
   const first = splitTitle(input.title, input.text);
   if (!first.title?.trim() && !input.template?.trim()) {
     throw new ToolInputError("Give a title, or start text with a level 1 heading.");
@@ -98,6 +107,9 @@ async function create(input: Input, context: ToolContext): Promise<{ text: strin
     const parent = await workspace.resolveDocument(parentRef);
     if (parent.deletedAt || parent.archivedAt) {
       throw new ToolInputError(`The parent "${displayTitle(parent.title)}" is ${parent.deletedAt ? "in the trash" : "archived"}. Choose another parent.`);
+    }
+    if (!parent.publishedAt) {
+      throw new ToolInputError(`The parent "${displayTitle(parent.title)}" is a draft, and Outline does not allow documents below a draft. Publish it first (organize_document), or choose another parent.`);
     }
     location.parentDocumentId = parent.id;
     where = `below "${displayTitle(parent.title)}" [${shortId(parent)}]`;
@@ -122,7 +134,8 @@ async function create(input: Input, context: ToolContext): Promise<{ text: strin
   const cache: MentionCache = new Map();
   const rootInput: Node = { title: first.title, text: first.text, children: input.children };
   const resolve = async (node: Node): Promise<Node> => {
-    const split = splitTitle(node.title, node.text);
+    // The root was split above; splitting it again would remove a second heading.
+    const split = node === rootInput ? { title: node.title, text: node.text } : splitTitle(node.title, node.text);
     if (!split.title?.trim() && node !== rootInput) {
       throw new ToolInputError("Each child needs a title, or text that starts with a level 1 heading.");
     }
@@ -136,6 +149,7 @@ async function create(input: Input, context: ToolContext): Promise<{ text: strin
   const publish = input.publish ?? true;
 
   const created: Created[] = [];
+  let currentTitle = "";
   const createNode = async (node: Node, place: Record<string, unknown>, depth: number, isFirst: boolean): Promise<void> => {
     const body: Record<string, unknown> = { ...place, publish };
     if (node.title !== undefined) {
@@ -147,6 +161,7 @@ async function create(input: Input, context: ToolContext): Promise<{ text: strin
     if (isFirst && templateId) {
       body.templateId = templateId;
     }
+    currentTitle = node.title ?? "(from the template)";
     const document = (await client.post<OutlineDocument>("documents.create", body)).data;
     created.push({ document, depth });
     for (const child of node.children ?? []) {
@@ -162,10 +177,15 @@ async function create(input: Input, context: ToolContext): Promise<{ text: strin
     if (created.length === 0) {
       throw error;
     }
-    const cause = error instanceof Error ? error.message : String(error);
+    const refusedAccess = error instanceof OutlineApiError && (error.status === 401 || error.status === 403);
     return {
       isError: true,
-      text: [`Created ${created.length} of ${plural(total, "document")} ${where}, then Outline refused the next one (${cause}):`, ...report(), "Create the rest with parent set to one of these ids."].join("\n"),
+      text: [
+        `Created ${created.length} of ${plural(total, "document")} ${where}, then the document "${displayTitle(currentTitle)}" failed: ${describeError(error)}`,
+        "Created:",
+        ...report(),
+        ...(refusedAccess ? [] : ["Create the rest with parent set to one of these ids."]),
+      ].join("\n"),
     };
   }
   const head = total === 1 ? `Created ${where}:` : `Created ${plural(total, "document")} ${where}:`;

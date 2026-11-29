@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { splitTitle } from "../../src/tools/create-document.js";
-import { collectionPolicies, collections, document, ids, workspaceRoutes } from "../fixtures.js";
+import { collections, document, ids, workspaceRoutes } from "../fixtures.js";
 import { callTool, jsonResponse, toolDefinition, type Route } from "../helpers.js";
 
 /** A fake documents.create that records each call and returns a new document. */
@@ -51,6 +51,14 @@ describe("splitTitle", () => {
     ["T", "## Sub\n\nbody", { title: "T", text: "## Sub\n\nbody" }],
     ["T", undefined, { title: "T", text: undefined }],
     [undefined, "# Only", { title: "Only", text: "" }],
+    [undefined, "# C#\n\nNotes", { title: "C#", text: "Notes" }],
+    ["C#", "# C#\n\nNotes", { title: "C#", text: "Notes" }],
+    [undefined, "# Closed ##\nx", { title: "Closed", text: "x" }],
+    [undefined, "    # indented code\n    x = 1", { title: undefined, text: "    # indented code\n    x = 1" }],
+    [undefined, "# Plan\n\n###\nBody", { title: "Plan", text: "###\nBody" }],
+    [undefined, "#\tTabbed\r\nBody", { title: "Tabbed", text: "Body" }],
+    [undefined, "# ###\n\nBody", { title: undefined, text: "# ###\n\nBody" }],
+    [undefined, "\n\n# After blank\nx", { title: "After blank", text: "x" }],
   ])("splits %j and %j", (title, text, expected) => {
     expect(splitTitle(title, text)).toEqual(expected);
   });
@@ -135,8 +143,54 @@ describe("create_document", () => {
     );
     expect(r.isError).toBe(true);
     expect(r.text).toBe(
-      ["Created 1 of 2 documents in the personal collection, then Outline refused the next one (Server error):", "- [New0000000] Root | rev 1", "Create the rest with parent set to one of these ids."].join("\n"),
+      [
+        'Created 1 of 2 documents in the personal collection, then the document "Kid" failed: Outline API error on documents.create (HTTP 500, internal): Server error',
+        "Created:",
+        "- [New0000000] Root | rev 1",
+        "Create the rest with parent set to one of these ids.",
+      ].join("\n"),
     );
+  });
+
+  it("does not tell to retry after a refused access", async () => {
+    const c = creator((index) => (index === 1 ? jsonResponse(403, { error: "authorization_error", message: "Authorization error" }) : undefined));
+    const r = await callTool({ ...workspaceRoutes, "/api/documents.create": c.route }, "create_document", { title: "Root", collection: "personal", children: [{ title: "Kid" }] });
+    expect(r.text).toContain('the document "Kid" failed: Outline refused access');
+    expect(r.text).not.toContain("Create the rest");
+  });
+
+  it("writes resolved mention links into the request", async () => {
+    const { c, result } = run({ title: "A", text: "Owner: @[Alice Chen]", collection: "personal" }, { "/api/users.list": () => [{ id: "u-alice", name: "Alice Chen" }] });
+    await result;
+    expect(c.bodies[0]!.text).toBe("Owner: @[Alice Chen](mention://user/u-alice)");
+  });
+
+  it("takes a child title from its heading", async () => {
+    const { c, result } = run({ title: "Root", collection: "personal", children: [{ text: "# Sub\n\nBody" }] });
+    expect((await result).isError).toBe(false);
+    expect(c.bodies[1]).toMatchObject({ title: "Sub", text: "Body" });
+  });
+
+  it("removes only the first heading of the root", async () => {
+    const { c, result } = run({ title: "Plan", text: "# Plan\n\n# Plan\n\nx", collection: "personal" });
+    await result;
+    expect(c.bodies[0]!.text).toBe("# Plan\n\nx");
+  });
+
+  it("refuses a draft parent, and children of a new draft, before any create", async () => {
+    const draftParent = run({ title: "X", parent: "xx1Ea07nhJ" }, { "/api/documents.info": () => document({ title: "plan", publishedAt: null }) });
+    const r1 = await draftParent.result;
+    expect(r1.text).toBe('The parent "plan" is a draft, and Outline does not allow documents below a draft. Publish it first (organize_document), or choose another parent.');
+    expect(draftParent.c.bodies).toHaveLength(0);
+    const draftWithChildren = run({ title: "X", collection: "personal", publish: false, children: [{ title: "Y" }] });
+    expect((await draftWithChildren.result).text).toMatch(/^Outline does not allow documents below a draft/);
+    expect(draftWithChildren.c.bodies).toHaveLength(0);
+  });
+
+  it("has no $ref in its schema", async () => {
+    const tool = await toolDefinition("create_document");
+    expect(JSON.stringify(tool)).not.toContain("$ref");
+    expect(JSON.stringify(tool)).not.toContain("$defs");
   });
 
   it("refuses a read-only collection before any create", async () => {
@@ -163,6 +217,7 @@ describe("create_document", () => {
     [{ title: "X", collection: "personal", children: [{ title: "" }] }, /Each child needs a title/],
     [{ title: "X", collection: "personal", children: Array.from({ length: 10 }, (_, i) => ({ title: `c${i}` })) }, /would create 11 documents; the limit is 10/],
     [{ title: "X", collection: "music" }, /is not a collection id/],
+    [{ title: "   ", collection: "personal", template: "Tmpl000001" }, /title must not be empty/],
   ])("explains %j before any create", async (args, message) => {
     const { c, result } = run(args);
     const r = await result;
@@ -171,5 +226,4 @@ describe("create_document", () => {
     expect(c.bodies).toHaveLength(0);
   });
 
-  void collectionPolicies;
 });

@@ -139,6 +139,31 @@ describe.skipIf(!liveEnabled)("edit_document against a real Outline", () => {
       }
     });
 
+    it("deletes adjacent occurrences, and replaces table cells once when Outline pads them", async () => {
+      const d = await fresh("replace_all positions", "foofoo bar foofoo\n\n| ColumnOneHeading | Col2 |\n|---|---|\n| x | x |\n\n| ColumnOneHeading | Col2 |\n|---|---|\n| aaaa aaaa | b |");
+      try {
+        const result = await liveTool("edit_document", {
+          document: d.urlId,
+          expected_revision: d.info.revision,
+          edits: [
+            { old_text: "foo", new_text: "", replace_all: true },
+            { old_text: "x", new_text: "pre x", replace_all: true },
+            { old_text: "aaaa", new_text: "z", replace_all: true },
+          ],
+        });
+        expect(result.isError, result.text).toBe(false);
+        const text = (await api<{ text: string }>("documents.info", { id: d.id })).text;
+        expect(text.startsWith(" bar \n") || text.startsWith("bar")).toBe(true);
+        expect(text).not.toContain("foo");
+        expect(text.match(/pre x/g)).toHaveLength(2);
+        expect(text).not.toContain("pre pre");
+        expect(text).not.toContain("aaaa");
+        expect(text.match(/\bz\b/g)).toHaveLength(2);
+      } finally {
+        await d.trash();
+      }
+    });
+
     it("refuses an empty title", async () => {
       const before = await current();
       const result = await liveTool("edit_document", { document: doc.urlId, expected_revision: before.revision, title: "   " });

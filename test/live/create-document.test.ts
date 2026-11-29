@@ -46,4 +46,10 @@ describe.skipIf(!liveEnabled)("create_document against a real Outline", () => {
       }
     }
   });
+
+  it("refuses children of a new draft before creating anything", async () => {
+    const result = await liveTool("create_document", { title: "better-outline-mcp live test: draft parent", collection: "personal", publish: false, children: [{ title: "better-outline-mcp live test: draft child" }] });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/does not allow documents below a draft/);
+  });
 });
