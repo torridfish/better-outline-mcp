@@ -6,7 +6,6 @@ import { describeError, fail, guarded, ok, ToolInputError } from "../src/tools/r
 describe("ok", () => {
   it("returns text, and structured content only when given", () => {
     expect(ok("hi")).toEqual({ content: [{ type: "text", text: "hi" }] });
-    expect(ok("hi", { a: 1 })).toEqual({ content: [{ type: "text", text: "hi" }], structuredContent: { a: 1 } });
   });
 });
 

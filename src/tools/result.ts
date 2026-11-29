@@ -32,11 +32,9 @@ function notFoundHint(endpoint: string): string {
   }
 }
 
-export function ok(text: string, structuredContent?: Record<string, unknown>): CallToolResult {
-  return {
-    content: [{ type: "text", text }],
-    ...(structuredContent ? { structuredContent } : {}),
-  };
+/** A successful result: plain text only, without structuredContent. */
+export function ok(text: string): CallToolResult {
+  return { content: [{ type: "text", text }] };
 }
 
 /** Converts an error into a tool result that states the cause and, where known, the next step. */

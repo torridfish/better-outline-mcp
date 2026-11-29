@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { MAX_UNITS, takeLines, textCost } from "../../src/tools/read-document.js";
 import { MAX_IMAGE_BYTES, findImages } from "../../src/tools/images.js";
-import { document, ids, workspaceRoutes } from "../fixtures.js";
+import { document, workspaceRoutes } from "../fixtures.js";
 import { callTool, jsonResponse, toolDefinition, type Route } from "../helpers.js";
 
 const text = ["intro line", "", "## Methods", "method text", "### Results", "first results", "## Evaluation", "### Results", "second results", ""].join("\n");
