@@ -68,7 +68,7 @@ MCP client ──> reverse proxy ──┬─ /mcp, /mcp0, /.well-known/oauth-pr
 
 ### Step 1: Check the Outline settings
 
-- Outline has a workspace setting that allows external MCP clients. It is on by default. It must be on, because Outline only lets MCP clients register and sign in when it is on. When an admin turns it off, this server also refuses all calls (HTTP 403), as the built-in server does.
+- Outline has a workspace setting that allows external MCP clients. It is on by default. It must be on, because Outline only lets MCP clients register and sign in when it is on. When an admin turns it off, this server refuses all calls with HTTP 403 and a message. (The built-in server answers 404 in this case.)
 - The MCP guidance that the admins can write in the Outline settings is added to the instructions of this server, as the built-in server does.
 - Do not set `OAUTH_DISABLE_DCR=true` in the Outline environment, unless all your MCP clients use a client that is registered in another way.
 - `OUTLINE_PUBLIC_URL` of this server must be the same origin as the `URL` setting of Outline.
@@ -194,7 +194,7 @@ A client without OAuth can send an Outline API key instead: `Authorization: Bear
 | The client cannot sign in | The MCP setting of the workspace is off, `OAUTH_DISABLE_DCR` is set, or the reverse proxy sends `/.well-known/oauth-authorization-server` or `/oauth/*` to this server. |
 | HTTP 502 "Outline could not check the access token" | `OUTLINE_INTERNAL_URL` does not reach Outline. Check it from the container or the host of this server. |
 | HTTP 403 "Invalid Origin" | The client sends an `Origin` header of another site. A browser-based client must run on the Outline origin. |
-| HTTP 403 "MCP access is turned off for this Outline workspace" | A workspace admin turned off external MCP clients in the Outline settings. The setting can take up to 60 seconds to apply. |
+| HTTP 403 "MCP access is turned off for this Outline workspace" | A workspace admin turned off external MCP clients in the Outline settings. A change of this setting, or of the MCP guidance, can take up to 60 seconds to apply. |
 | `/mcp0` answers 404 | `LEGACY_MCP_PATH` is empty, or the rule of step 3 does not include `/mcp0`. |
 
 ## Development

@@ -106,8 +106,8 @@ export class Authenticator {
       role: info.user.role,
       teamId: info.team?.id,
       teamName: info.team?.name,
-      // Outline treats a missing preference as on.
-      mcpAllowed: info.team?.preferences?.mcp !== false,
+      // The same check as Outline: a missing preference is on, and any false value is off.
+      mcpAllowed: Boolean(info.team?.preferences?.mcp ?? true),
       guidance: typeof info.team?.guidanceMCP === "string" && info.team.guidanceMCP.trim() !== "" ? info.team.guidanceMCP.trim() : undefined,
     };
     if (!this.cache.has(key) && this.cache.size >= this.maxEntries) {
