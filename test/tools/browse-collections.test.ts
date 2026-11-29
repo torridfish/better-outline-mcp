@@ -51,7 +51,7 @@ describe("browse_collections without a target", () => {
   it("lists the collections with one API call", async () => {
     const result = await browse({});
     expect(result.isError).toBe(false);
-    expect(result.text).toBe(["2 collections:", "[D2vpoD4pxc] music", "[Sch00lAbcd] school", "", "Give collection to see its document tree."].join("\n"));
+    expect(result.text).toBe(["2 collections:", "[D2vpoD4pxc] music", "[Sch00lAbcd] school", "", "Give collection to see its document tree, or give depth alone (for example depth 10) to see the trees of all collections in one call."].join("\n"));
     expect(paths(result)).toEqual(["collections.list"]);
     expect(result.raw.result.structuredContent).toBeUndefined();
   });
@@ -112,10 +112,19 @@ describe("browse_collections without a target", () => {
 });
 
 describe("browse_collections with a collection", () => {
-  it("shows two levels by default, with the number of hidden documents, in three API calls", async () => {
+  it("shows all levels of a small collection by default, in three API calls", async () => {
     const result = await browse({ collection: "D2vpoD4pxc" });
-    expect(result.text).toBe(["[D2vpoD4pxc] music", "3 published documents, showing 2 levels:", "- [mKdTAojAQw] guitar", "  - [xx1Ea07nhJ] note (+1 below)"].join("\n"));
+    expect(result.text).toBe(["[D2vpoD4pxc] music", "3 published documents, showing all levels:", "- [mKdTAojAQw] guitar", "  - [xx1Ea07nhJ] note", "    - [cOEBRahSNV] 2026-11-28"].join("\n"));
     expect(paths(result)).toEqual(["collections.info", "collections.documents", "documents.list"]);
+  });
+
+  it("shows two levels of a collection with more than SMALL_TREE documents by default, with the number of hidden documents", async () => {
+    const deep = (top: number, below: number): NavigationNode[] => Array.from({ length: top }, (_, i) => node(`t${i}`, [node(`m${i}`, Array.from({ length: below }, (_, j) => node(`l${i}-${j}`)))]));
+    const small = await browse({ collection: "D2vpoD4pxc" }, { "/api/collections.documents": () => deep(10, 3) });
+    expect(small.text.split("\n")[1]).toBe("50 published documents, showing all levels:");
+    const large = await browse({ collection: "D2vpoD4pxc" }, { "/api/collections.documents": () => deep(10, 4) });
+    expect(large.text.split("\n")[1]).toBe("60 published documents, showing 2 levels:");
+    expect(large.text).toContain("- [t0] t0\n  - [m0] m0 (+4 below)");
   });
 
   it("marks documents without text as empty, from one documents.list call", async () => {

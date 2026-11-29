@@ -7,6 +7,18 @@ import type { ToolContext, ToolRegistrar } from "./types.js";
 
 /** Upper limit for the number of document lines in one result. */
 export const MAX_NODES = 300;
+/** A collection or branch with up to this many documents shows all levels when no depth is given. */
+export const SMALL_TREE = 50;
+/** The depth that shows all levels. */
+const ALL_LEVELS = 100;
+/** The depth for a larger tree when no depth is given. */
+const DEFAULT_DEPTH = 2;
+
+/** The depth to show: the given one, or all levels for a small tree, or DEFAULT_DEPTH. */
+function depthFor(given: number | undefined, total: number): number {
+  return given ?? (total <= SMALL_TREE ? ALL_LEVELS : DEFAULT_DEPTH);
+}
+
 /** Number of collection trees that the every-collection mode reads at the same time. */
 const TREE_BATCH = 4;
 
@@ -22,7 +34,7 @@ const inputSchema = z.object({
     .min(1)
     .max(10)
     .optional()
-    .describe("Number of tree levels to show. Default 2 with collection or document. Without them, giving depth also shows that many levels of every collection."),
+    .describe(`Number of tree levels to show. Default with collection or document: all levels for up to ${SMALL_TREE} documents, otherwise 2. Without collection and document, depth shows that many levels of every collection in one call (depth 10 shows all of a small workspace).`),
 });
 
 type Input = z.infer<typeof inputSchema>;
@@ -135,7 +147,12 @@ async function listCollections(depth: number | undefined, context: ToolContext):
     return "The user can read no collections.";
   }
   if (depth === undefined) {
-    return [`${plural(collections.length, "collection")}:`, ...collections.map((collection) => collectionLine(collection, context)), "", "Give collection to see its document tree."].join("\n");
+    return [
+      `${plural(collections.length, "collection")}:`,
+      ...collections.map((collection) => collectionLine(collection, context)),
+      "",
+      "Give collection to see its document tree, or give depth alone (for example depth 10) to see the trees of all collections in one call.",
+    ].join("\n");
   }
 
   const budget = { left: MAX_NODES };
@@ -189,12 +206,13 @@ async function listCollections(depth: number | undefined, context: ToolContext):
   return [`${plural(collections.length, "collection")}, top ${plural(depth, "level")} of each:`, "", blocks.join("\n\n"), ...(truncated ? ["", truncatedNote(depth, "all")] : [])].join("\n");
 }
 
-async function showCollection(collection: OutlineCollection, depth: number, context: ToolContext): Promise<string> {
+async function showCollection(collection: OutlineCollection, givenDepth: number | undefined, context: ToolContext): Promise<string> {
   const tree = await context.workspace.tree(collection.id);
   if (tree === undefined) {
     throw new ToolInputError(`The document tree of the collection "${displayTitle(collection.name)}" is not readable for this user.`);
   }
   const total = countNodes(tree);
+  const depth = depthFor(givenDepth, total);
   const header = collectionLine(collection, context);
   if (total === 0) {
     return `${header}\nNo published documents. ${NOT_IN_TREE} For drafts and archived documents use search_documents with status.`;
@@ -216,7 +234,7 @@ function findNode(nodes: NavigationNode[], id: string, ancestors: string[] = [])
   return undefined;
 }
 
-async function showDocument(reference: string, depth: number, context: ToolContext): Promise<string> {
+async function showDocument(reference: string, givenDepth: number | undefined, context: ToolContext): Promise<string> {
   const { workspace } = context;
   const document = await workspace.resolveDocument(reference);
   const name = `"${displayTitle(document.title)}" [${shortId(document)}]`;
@@ -246,6 +264,7 @@ async function showDocument(reference: string, depth: number, context: ToolConte
   if (children.length === 0) {
     return `${header}\nNo documents below this document.`;
   }
+  const depth = depthFor(givenDepth, countNodes(children));
   const rendered = renderTree(children, depth, { left: MAX_NODES }, 0, empty);
   return [header, `${plural(countNodes(children), "document")} below, ${levels(depth, rendered.collapsed)}:`, ...rendered.lines, ...(rendered.truncated ? ["", truncatedNote(depth, "one")] : [])].join("\n");
 }
@@ -257,7 +276,7 @@ export const registerBrowseCollections: ToolRegistrar = (server, context) => {
       title: "Browse collections",
       description:
         "Shows how the workspace is organized. Without parameters: the list of collections, with a mark on those where the user cannot create documents, and \"about:\" with the description of a collection that has one. " +
-        "With collection or document: the tree of published documents below it, as an indented list of ids in [brackets] and titles; (empty) marks a document that has no text at all (its children can have text). With depth alone: the top levels of every collection. " +
+        "With collection or document: the tree of published documents below it, as an indented list of ids in [brackets] and titles; (empty) marks a document that has no text at all (its children can have text). With depth alone: the top levels of every collection in one call. " +
         "Use it to find where a document is or where a new one belongs. To find documents by content, date or status, use search_documents.",
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       inputSchema,
@@ -269,10 +288,10 @@ export const registerBrowseCollections: ToolRegistrar = (server, context) => {
         throw new ToolInputError("Give document or collection, not both. document alone shows the tree below that document.");
       }
       if (document) {
-        return ok(await showDocument(document, input.depth ?? 2, context));
+        return ok(await showDocument(document, input.depth, context));
       }
       if (collection) {
-        return ok(await showCollection(await context.workspace.resolveCollection(collection), input.depth ?? 2, context));
+        return ok(await showCollection(await context.workspace.resolveCollection(collection), input.depth, context));
       }
       return ok(await listCollections(input.depth, context));
     }),
