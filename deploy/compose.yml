@@ -1,0 +1,26 @@
+# Runs better-outline-mcp next to an Outline instance that runs with Docker Compose.
+# The service joins the network of the Outline project, so that it reaches Outline at http://outline:3000
+# and the reverse proxy (for example cloudflared) of that project reaches it at http://better-outline-mcp:8787.
+#
+# Usage: copy deploy/.env.example to deploy/.env, fill it in, then run
+#   docker compose -f deploy/compose.yml --env-file deploy/.env up -d --build
+name: better-outline-mcp
+
+services:
+  better-outline-mcp:
+    build: ..
+    environment:
+      OUTLINE_PUBLIC_URL: ${OUTLINE_PUBLIC_URL:?set OUTLINE_PUBLIC_URL in deploy/.env}
+      OUTLINE_INTERNAL_URL: ${OUTLINE_INTERNAL_URL:-http://outline:3000}
+      MCP_PATH: ${MCP_PATH:-/mcp}
+      LEGACY_MCP_PATH: ${LEGACY_MCP_PATH-/mcp0}
+      PORT: "8787"
+    networks:
+      - outline
+    restart: unless-stopped
+    mem_limit: 256m
+
+networks:
+  outline:
+    name: ${OUTLINE_NETWORK:?set OUTLINE_NETWORK in deploy/.env}
+    external: true
