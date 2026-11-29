@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { NavigationNode, OutlineCollection } from "../outline/types.js";
 import { shortId } from "../outline/workspace.js";
-import { displayTitle, documentStatus, plural, truncate } from "./format.js";
+import { displayTitle, documentStatus, OUTPUT_UNITS, plural, textCost, truncate } from "./format.js";
 import { guarded, ok, ToolInputError } from "./result.js";
 import type { ToolContext, ToolRegistrar } from "./types.js";
 
@@ -34,7 +34,7 @@ const inputSchema = z.object({
     .min(1)
     .max(10)
     .optional()
-    .describe(`Number of tree levels to show. Default with collection or document: all levels for up to ${SMALL_TREE} documents, otherwise 2. Without collection and document, depth shows that many levels of every collection in one call (depth 10 shows all of a small workspace).`),
+    .describe(`Number of tree levels to show. Default with collection or document: all levels for up to ${SMALL_TREE} documents, otherwise 2. Without collection and document, depth shows that many levels of every collection in one call (depth 10 shows all levels while the output limit allows).`),
 });
 
 type Input = z.infer<typeof inputSchema>;
@@ -60,7 +60,18 @@ interface Rendered {
  * Renders a tree as an indented list. A node whose children are below the depth limit gets "(+N below)",
  * where N is the number of documents below it.
  */
-export function renderTree(nodes: NavigationNode[], depth: number, budget: { left: number }, indent = 0, empty?: ReadonlySet<string>): Rendered {
+/** What a tree may still use: lines, and optionally output units (see OUTPUT_UNITS). */
+export interface TreeBudget {
+  left: number;
+  units?: number;
+}
+
+/** A tree budget for one result: MAX_NODES lines, and the output units without a reserve for the header lines. */
+function treeBudget(): TreeBudget {
+  return { left: MAX_NODES, units: OUTPUT_UNITS - 2_000 };
+}
+
+export function renderTree(nodes: NavigationNode[], depth: number, budget: TreeBudget, indent = 0, empty?: ReadonlySet<string>): Rendered {
   const lines: string[] = [];
   let collapsed = false;
   if (depth < 1) {
@@ -70,12 +81,22 @@ export function renderTree(nodes: NavigationNode[], depth: number, budget: { lef
     if (budget.left <= 0) {
       return { lines, truncated: true, collapsed };
     }
-    budget.left -= 1;
     const children = node.children ?? [];
     const hide = depth === 1 && children.length > 0;
-    collapsed ||= hide;
     const marks = `${empty?.has(node.id) ? " (empty)" : ""}${hide ? ` (+${countNodes(children)} below)` : ""}`;
-    lines.push(`${"  ".repeat(indent)}- [${shortId(node)}] ${displayTitle(node.title)}${marks}`);
+    const line = `${"  ".repeat(indent)}- [${shortId(node)}] ${displayTitle(node.title)}${marks}`;
+    // Long titles, for example in Chinese or Japanese, can fill the output before MAX_NODES lines.
+    const cost = textCost(line) + 1;
+    if (budget.units !== undefined) {
+      if (budget.units < cost) {
+        budget.left = 0;
+        return { lines, truncated: true, collapsed };
+      }
+      budget.units -= cost;
+    }
+    budget.left -= 1;
+    collapsed ||= hide;
+    lines.push(line);
     if (depth > 1 && children.length > 0) {
       const below = renderTree(children, depth - 1, budget, indent + 1, empty);
       lines.push(...below.lines);
@@ -126,12 +147,15 @@ async function emptyDocuments(collectionId: string, total: number, max: number, 
   }
 }
 
-function levels(depth: number, collapsed: boolean): string {
-  return collapsed ? `showing ${plural(depth, "level")}` : "showing all levels";
+function levels(depth: number, rendered: Rendered): string {
+  if (rendered.truncated) {
+    return `showing the first ${rendered.lines.length}`;
+  }
+  return rendered.collapsed ? `showing ${plural(depth, "level")}` : "showing all levels";
 }
 
-function truncatedNote(depth: number, mode: "all" | "one"): string {
-  const stopped = `Output stopped after ${MAX_NODES} documents.`;
+function truncatedNote(depth: number, mode: "all" | "one", shown: number): string {
+  const stopped = `Output stopped after ${plural(shown, "document")} (the output limit).`;
   if (mode === "all") {
     return `${stopped} Give collection to see one collection${depth > 1 ? ", or use a smaller depth" : ""}.`;
   }
@@ -155,7 +179,7 @@ async function listCollections(depth: number | undefined, context: ToolContext):
     ].join("\n");
   }
 
-  const budget = { left: MAX_NODES };
+  const budget = treeBudget();
   const blocks: string[] = [];
   let truncated = false;
   // Trees are read in small batches, and reading stops when the output is full:
@@ -203,7 +227,7 @@ async function listCollections(depth: number | undefined, context: ToolContext):
       blocks.push([header, ...rendered.lines].join("\n"));
     });
   }
-  return [`${plural(collections.length, "collection")}, top ${plural(depth, "level")} of each:`, "", blocks.join("\n\n"), ...(truncated ? ["", truncatedNote(depth, "all")] : [])].join("\n");
+  return [`${plural(collections.length, "collection")}, top ${plural(depth, "level")} of each:`, "", blocks.join("\n\n"), ...(truncated ? ["", truncatedNote(depth, "all", MAX_NODES - budget.left)] : [])].join("\n");
 }
 
 async function showCollection(collection: OutlineCollection, givenDepth: number | undefined, context: ToolContext): Promise<string> {
@@ -217,8 +241,8 @@ async function showCollection(collection: OutlineCollection, givenDepth: number 
   if (total === 0) {
     return `${header}\nNo published documents. ${NOT_IN_TREE} For drafts and archived documents use search_documents with status.`;
   }
-  const rendered = renderTree(tree, depth, { left: MAX_NODES }, 0, await emptyDocuments(collection.id, total, EMPTY_LOOKUP_ONE, context));
-  return [header, `${plural(total, "published document")}, ${levels(depth, rendered.collapsed)}:`, ...rendered.lines, ...(rendered.truncated ? ["", truncatedNote(depth, "one")] : [])].join("\n");
+  const rendered = renderTree(tree, depth, treeBudget(), 0, await emptyDocuments(collection.id, total, EMPTY_LOOKUP_ONE, context));
+  return [header, `${plural(total, "published document")}, ${levels(depth, rendered)}:`, ...rendered.lines, ...(rendered.truncated ? ["", truncatedNote(depth, "one", rendered.lines.length)] : [])].join("\n");
 }
 
 function findNode(nodes: NavigationNode[], id: string, ancestors: string[] = []): { node: NavigationNode; ancestors: string[] } | undefined {
@@ -265,8 +289,8 @@ async function showDocument(reference: string, givenDepth: number | undefined, c
     return `${header}\nNo documents below this document.`;
   }
   const depth = depthFor(givenDepth, countNodes(children));
-  const rendered = renderTree(children, depth, { left: MAX_NODES }, 0, empty);
-  return [header, `${plural(countNodes(children), "document")} below, ${levels(depth, rendered.collapsed)}:`, ...rendered.lines, ...(rendered.truncated ? ["", truncatedNote(depth, "one")] : [])].join("\n");
+  const rendered = renderTree(children, depth, treeBudget(), 0, empty);
+  return [header, `${plural(countNodes(children), "document")} below, ${levels(depth, rendered)}:`, ...rendered.lines, ...(rendered.truncated ? ["", truncatedNote(depth, "one", rendered.lines.length)] : [])].join("\n");
 }
 
 export const registerBrowseCollections: ToolRegistrar = (server, context) => {

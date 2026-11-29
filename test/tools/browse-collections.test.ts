@@ -118,6 +118,27 @@ describe("browse_collections with a collection", () => {
     expect(paths(result)).toEqual(["collections.info", "collections.documents", "documents.list"]);
   });
 
+  it("shows all levels of a small branch by default in document mode, and two levels of a larger one", async () => {
+    const branch = (below: number) => [{ id: ids.guitar, url: "/doc/guitar-mKdTAojAQw", title: "guitar", children: Array.from({ length: 10 }, (_, i) => node(`m${i}`, [node(`n${i}`, Array.from({ length: below }, (_, j) => node(`l${i}-${j}`)))])) }];
+    const small = await browse({ document: "mKdTAojAQw" }, { "/api/collections.documents": () => branch(3) });
+    expect(small.text.split("\n")[1]).toBe("50 documents below, showing all levels:");
+    const large = await browse({ document: "mKdTAojAQw" }, { "/api/collections.documents": () => branch(4) });
+    expect(large.text.split("\n")[1]).toBe("60 documents below, showing 2 levels:");
+    expect(large.text).toContain("- [m0] m0\n  - [n0] n0 (+4 below)");
+  });
+
+  it("stops before the output limit when long titles fill it, and says how many documents it shows", async () => {
+    // 250 titles of 100 CJK characters cost about 100,000 units, more than OUTPUT_UNITS.
+    const long = Array.from({ length: 250 }, (_, i) => ({ id: `id-${i}`, url: `/doc/d-${String(i).padStart(10, "A")}`, title: "長".repeat(100), children: [] }));
+    const result = await browse({ collection: "D2vpoD4pxc", depth: 1 }, { "/api/collections.documents": () => long });
+    const lines = result.text.split("\n");
+    const shown = lines.filter((line) => line.startsWith("- [")).length;
+    expect(shown).toBeGreaterThan(50);
+    expect(shown).toBeLessThan(250);
+    expect(lines[1]).toBe(`250 published documents, showing the first ${shown}:`);
+    expect(lines.at(-1)).toBe(`Output stopped after ${shown} documents (the output limit). Give document to open one branch.`);
+  });
+
   it("shows two levels of a collection with more than SMALL_TREE documents by default, with the number of hidden documents", async () => {
     const deep = (top: number, below: number): NavigationNode[] => Array.from({ length: top }, (_, i) => node(`t${i}`, [node(`m${i}`, Array.from({ length: below }, (_, j) => node(`l${i}-${j}`)))]));
     const small = await browse({ collection: "D2vpoD4pxc" }, { "/api/collections.documents": () => deep(10, 3) });
@@ -345,14 +366,14 @@ describe("browse_collections output limit", () => {
   it("stops a collection tree after the limit and says how to continue", async () => {
     const result = await browse({ collection: "D2vpoD4pxc" }, { "/api/collections.documents": () => wide(MAX_NODES + 50) });
     const lines = result.text.split("\n");
-    expect(lines[1]).toBe(`${MAX_NODES + 50} published documents, showing all levels:`);
+    expect(lines[1]).toBe(`${MAX_NODES + 50} published documents, showing the first ${MAX_NODES}:`);
     expect(lines.filter((line) => line.startsWith("- ["))).toHaveLength(MAX_NODES);
-    expect(lines.at(-1)).toBe(`Output stopped after ${MAX_NODES} documents. Use a smaller depth, or give document to open one branch.`);
+    expect(lines.at(-1)).toBe(`Output stopped after ${MAX_NODES} documents (the output limit). Use a smaller depth, or give document to open one branch.`);
   });
 
   it("does not suggest a smaller depth at depth 1", async () => {
     const result = await browse({ collection: "D2vpoD4pxc", depth: 1 }, { "/api/collections.documents": () => wide(MAX_NODES + 1) });
-    expect(result.text.split("\n").at(-1)).toBe(`Output stopped after ${MAX_NODES} documents. Give document to open one branch.`);
+    expect(result.text.split("\n").at(-1)).toBe(`Output stopped after ${MAX_NODES} documents (the output limit). Give document to open one branch.`);
   });
 
   it("does not report a stop for a tree of exactly the limit", async () => {
@@ -363,8 +384,8 @@ describe("browse_collections output limit", () => {
   it("stops the tree below a document after the limit", async () => {
     const tree = [{ id: ids.guitar, url: "/doc/guitar-mKdTAojAQw", title: "guitar", children: wide(MAX_NODES + 5) }];
     const result = await browse({ document: "mKdTAojAQw" }, { "/api/collections.documents": () => tree });
-    expect(result.text.split("\n")[1]).toBe(`${MAX_NODES + 5} documents below, showing all levels:`);
-    expect(result.text.split("\n").at(-1)).toMatch(/^Output stopped after 300 documents\. Use a smaller depth, or give document/);
+    expect(result.text.split("\n")[1]).toBe(`${MAX_NODES + 5} documents below, showing the first ${MAX_NODES}:`);
+    expect(result.text.split("\n").at(-1)).toMatch(/^Output stopped after 300 documents \(the output limit\)\. Use a smaller depth, or give document/);
   });
 
   it("shares the limit between collections, and does not read trees after the output is full", async () => {
@@ -380,7 +401,7 @@ describe("browse_collections output limit", () => {
     expect(result.text).toContain("[Collection1] c1 | 7 published documents\n  - [AAAAAAAAA0] doc 0\n\n");
     expect(result.text).toContain("[Collection2] c2 | 7 published documents\n  (not shown: give collection to see them)");
     expect(result.text).toContain("[Collection9] c9\n  (not shown: give collection to see it)");
-    expect(result.text.split("\n").at(-1)).toBe(`Output stopped after ${MAX_NODES} documents. Give collection to see one collection, or use a smaller depth.`);
+    expect(result.text.split("\n").at(-1)).toBe(`Output stopped after ${MAX_NODES} documents (the output limit). Give collection to see one collection, or use a smaller depth.`);
   });
 
   it("reads every tree when the output is not full", async () => {
