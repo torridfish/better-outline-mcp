@@ -21,7 +21,7 @@ All 15 tools follow these rules:
 - **Short ids.** Documents and collections are shown as a short id in brackets, for example `[mKdTAojAQw]`. Each tool also accepts a URL or a UUID.
 - **Tools by task, not by endpoint.** For example, `organize_document` moves, publishes, unpublishes, duplicates and restores.
 - **Errors that tell the next step.** For example, `write_comment` on an archived document answers: "`[id] title` is archived, and Outline does not allow comments on it. Restore it first with organize_document."
-- **Safe changes.** `edit_document` needs the revision that the agent read. Destructive tools have a dry run. No tool deletes a document or a comment permanently.
+- **Safe changes.** `edit_document` needs the revision that the agent read. Destructive tools have a dry run. No tool deletes a document permanently, and no tool deletes a comment.
 - **Correct MCP annotations** (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) on every tool.
 
 ## Tool mapping
@@ -46,7 +46,7 @@ The built-in server has 20 tools. better-outline-mcp has 15.
 | `create_attachment` | `upload_attachment` | Uploads from a URL or from base64 data, and returns the markdown to add with `edit_document`. |
 | `delete_document` | `archive_or_trash_document` | Archive or trash, with a dry run that shows the documents below and the documents that link to it. Never deletes permanently. |
 | `delete_collection` | `delete_collection` | The dry run is on by default and counts the affected documents. The agent must call again with `dry_run: false` after the user agrees. |
-| `delete_comment` | (none) | Not provided, because Outline deletes a comment permanently. Delete comments in Outline. |
+| `delete_comment` | (none) | Not provided. Outline only marks a deleted comment as deleted in its database, but it has no API endpoint and no user interface to restore it, so a user cannot undo the deletion. Delete comments in Outline. |
 
 The built-in `outline://icons` resource is not provided. The `icon` parameter of `manage_collection` names some valid icons and recommends an emoji.
 
