@@ -60,6 +60,11 @@ export class Workspace {
     return this.collectionsPromise;
   }
 
+  /** The personal collection of the user, or undefined when it does not exist yet. Only the owner sees it. */
+  async personalCollection(): Promise<OutlineCollection | undefined> {
+    return (await this.collections()).find((collection) => Boolean(collection.ownerId));
+  }
+
   /**
    * Whether the user may create documents in a collection.
    * @returns undefined when Outline did not report it for this collection.
