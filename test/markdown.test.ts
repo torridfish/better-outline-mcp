@@ -220,7 +220,35 @@ describe("headings with links and shortened names", () => {
     expect(line("Does latent CoT actually…")).toBe(2);
     expect(line("Does latent CoT…")).toEqual([2, 4]);
     expect(line("Notes > Does latent CoT a…")).toBe(2);
-    expect(line("No… > Does latent CoT help planning")).toBe(4);
+    expect(line("Not… > Does latent CoT help planning")).toBe(4);
+  });
+
+  it("needs at least 3 characters before the …", () => {
+    expect(line("Wai…")).toEqual([6, 8]);
+    expect(line("Wa…")).toBe("none");
+    expect(line("W…")).toBe("none");
+  });
+
+  it("matches the shown text of a link in a link, and of an escaped bracket", () => {
+    const nested = parseHeadings(splitLines(["## [![badge](img.svg)](https://example.com) Build", "## [a[b](x)](y)", "## \\[not a link](x)"].join("\n")));
+    for (const heading of nested) {
+      const shown = headingLabel(heading.text);
+      const match = findSection(nested, shown);
+      expect(match.kind === "found" && match.heading.line, shown).toBe(heading.line);
+    }
+    expect(headingLabel(nested[0]!.text)).toBe("badge Build");
+    expect(headingLabel(nested[2]!.text)).toBe("\\[not a link](x)");
+  });
+
+  it("refuses a name with an empty part", () => {
+    expect(line("Notes > …")).toBe("none");
+    expect(line("… > Does latent CoT help planning")).toBe("none");
+  });
+
+  it("prefers an exact heading only among the headings under the given parent", () => {
+    const tree = parseHeadings(splitLines(["## FAQ...", "## Parent", "### FAQ Answers"].join("\n")));
+    const found = findSection(tree, "Parent > FAQ...");
+    expect(found.kind === "found" && found.heading.line).toBe(3);
   });
 
   it("prefers a heading that is exactly the name, also when it ends with ...", () => {

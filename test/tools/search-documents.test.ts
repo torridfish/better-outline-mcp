@@ -252,7 +252,7 @@ describe("search_documents output", () => {
 
   it("says that a draft without a collection has none", async () => {
     const result = await search({ "/api/documents.list": page([document({ collectionId: null, publishedAt: null })], 1) }, { status: "draft" });
-    expect(result.text).toContain("[cOEBRahSNV] 2026-11-28\n  in: no collection (also not in Personal) | updated 2026-11-29 | rev 24 | draft");
+    expect(result.text).toContain("[cOEBRahSNV] 2026-11-28\n  in: no collection (also not the personal one) | updated 2026-11-29 | rev 24 | draft");
   });
 
   it("returns no structured content", async () => {

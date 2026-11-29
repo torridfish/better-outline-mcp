@@ -86,11 +86,27 @@ export function parseHeadings(lines: string[]): Heading[] {
   return headings;
 }
 
+/** A link or an image, not after a backslash: group 1 is its label. */
+const LINK = /(?<!\\)!?\[((?:\\.|[^\]\\])*)\]\([^)]*\)/g;
+
+/**
+ * Reduces each link and image to its label, until none is left. One pass is not enough for a link in a link
+ * ("[![alt](img)](url)"), and the result must not change when it is reduced again: a shown heading must match itself.
+ */
+function linkLabels(text: string): string {
+  for (let pass = 0; pass < 10; pass += 1) {
+    const next = text.replace(LINK, "$1");
+    if (next === text) {
+      return text;
+    }
+    text = next;
+  }
+  return text;
+}
+
 /** Heading text for comparison: links reduced to their label, no emphasis or code marks, single spaces, lower case. */
 export function normalizeHeading(text: string): string {
-  return text
-    .replace(/^#+\s*/, "")
-    .replace(/!?\[((?:\\.|[^\]\\])*)\]\([^)]*\)/g, "$1")
+  return linkLabels(text.replace(/^#+\s*/, ""))
     .replace(/\\([\\`*_{}[\]()#+\-.!])/g, "$1")
     .replace(/[*_`~]/g, "")
     .replace(/\s+/g, " ")
@@ -103,9 +119,12 @@ export function normalizeHeading(text: string): string {
  * "(empty heading)" for an empty one.
  */
 export function headingLabel(text: string): string {
-  const label = text.replace(/!?\[((?:\\.|[^\]\\])*)\]\([^)]*\)/g, "$1");
+  const label = linkLabels(text);
   return label.trim() === "" ? "(empty heading)" : label;
 }
+
+/** The shortest prefix that matches: a shorter one is more likely a guess than a copied heading. */
+const MIN_PREFIX = 3;
 
 /** One part of a section name. A part that ends with "…" (copied from a shortened heading) matches as a prefix. */
 interface NamePart {
@@ -122,7 +141,7 @@ function namePart(raw: string): NamePart {
 
 function partMatches(heading: string, part: NamePart): boolean {
   const text = normalizeHeading(heading);
-  return text === part.whole || (part.prefix && text.startsWith(part.text));
+  return text === part.whole || (part.prefix && [...part.text].length >= MIN_PREFIX && text.startsWith(part.text));
 }
 
 export type SectionMatch = { kind: "found"; heading: Heading } | { kind: "none" } | { kind: "ambiguous"; candidates: Heading[] };
@@ -139,12 +158,10 @@ export type SectionMatch = { kind: "found"; heading: Heading } | { kind: "none" 
  * Only when nothing matches, the given ancestors may skip levels.
  */
 export function findSection(headings: Heading[], name: string): SectionMatch {
-  const parts = name
-    .split(" > ")
-    .map(namePart)
-    .filter((part) => part.text !== "");
+  const parts = name.split(" > ").map(namePart);
+  // An empty part ("A > …") names no heading. Dropping it would silently change what the name means.
   const wanted = parts.at(-1);
-  if (wanted === undefined) {
+  if (wanted === undefined || parts.some((part) => part.text === "")) {
     return { kind: "none" };
   }
   const pick = (candidates: Heading[]): SectionMatch | undefined => {
@@ -154,11 +171,14 @@ export function findSection(headings: Heading[], name: string): SectionMatch {
     }
     return unique.length > 1 ? { kind: "ambiguous", candidates: unique.sort((a, b) => a.line - b.line) } : undefined;
   };
-  // A heading that is exactly the name wins over the headings that only start with it.
-  const exact = headings.filter((heading) => normalizeHeading(heading.text) === wanted.whole);
-  const named = exact.length > 0 ? exact : headings.filter((heading) => partMatches(heading.text, wanted));
+  const named = headings.filter((heading) => partMatches(heading.text, wanted));
+  // Among the matches, a heading that is exactly the name wins over the headings that only start with it.
+  const preferExact = (candidates: Heading[]) => {
+    const exact = candidates.filter((heading) => normalizeHeading(heading.text) === wanted.whole);
+    return exact.length > 0 ? exact : candidates;
+  };
   if (parts.length === 1) {
-    return pick(named) ?? { kind: "none" };
+    return pick(preferExact(named)) ?? { kind: "none" };
   }
 
   const wantedAncestors = parts.slice(0, -1);
@@ -177,5 +197,5 @@ export function findSection(headings: Heading[], name: string): SectionMatch {
   };
   const whole = normalizeHeading(name);
   const literal = headings.filter((heading) => normalizeHeading(heading.text) === whole);
-  return pick([...named.filter(endsWith), ...literal]) ?? pick(named.filter(inOrder)) ?? { kind: "none" };
+  return pick([...preferExact(named.filter(endsWith)), ...literal]) ?? pick(preferExact(named.filter(inOrder))) ?? { kind: "none" };
 }
