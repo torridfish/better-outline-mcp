@@ -9,24 +9,51 @@ const inputSchema = z.object({
   document: z.string().describe("The document: its id in [brackets] or its URL."),
   action: z
     .enum(["archive", "trash"])
-    .describe('"archive": hide it from the tree but keep it searchable with status "archived". "trash": move it to the trash. Both can be undone with organize_document action "restore".'),
+    .describe('"archive": hide it from the tree but keep it searchable with status "archived"; no time limit. "trash": move it to the trash, which Outline empties after 30 days. Undo either with organize_document action "restore".'),
   reason: z.string().max(500).optional().describe("A short reason that Outline shows with the archived or deleted document."),
   dry_run: z.boolean().optional().describe("Show what would be affected (documents below it, links to it) without changing anything. Default false."),
 });
 
 type Input = z.infer<typeof inputSchema>;
 
-function countNodes(nodes: NavigationNode[]): number {
-  return nodes.reduce((total, node) => total + 1 + countNodes(node.children ?? []), 0);
+/** The documents below the given nodes, each parent before its children. */
+function flatten(nodes: NavigationNode[]): NavigationNode[] {
+  return nodes.flatMap((node) => [node, ...flatten(node.children ?? [])]);
 }
 
-/** What else the action affects: the documents below it, which Outline archives or deletes with it, and links to it. */
-async function impact(document: OutlineDocument, context: ToolContext): Promise<string[]> {
+/** How many ids the trash result lists for restoring. */
+const MAX_LISTED = 10;
+
+interface Impact {
+  notes: string[];
+  /** The published documents below it, each parent before its children. */
+  below: NavigationNode[];
+}
+
+/** What else the action affects: the documents below it, the drafts directly below it, and published documents that link to it. */
+async function impact(document: OutlineDocument, action: Input["action"], context: ToolContext): Promise<Impact> {
   const notes: string[] = [];
   const location = await context.workspace.locate(document).catch(() => undefined);
-  const below = location ? countNodes(location.node.children ?? []) : 0;
-  if (below > 0) {
-    notes.push(`${plural(below, "published document")} below it ${below === 1 ? "goes" : "go"} with it.`);
+  const below = location ? flatten(location.node.children ?? []) : [];
+  if (below.length > 0) {
+    notes.push(`${plural(below.length, "published document")} below it ${below.length === 1 ? "goes" : "go"} with it.`);
+  }
+  // documents.list shows only the caller's own drafts. Outline archives drafts below with the document, but leaves them out of the trash.
+  const drafts = await context.client
+    .post<OutlineDocument[]>("documents.list", {
+      filters: [
+        { field: "parentDocumentId", operator: "eq", value: document.id },
+        { field: "archivedAt", operator: "isNull" },
+        { field: "publishedAt", operator: "isNull" },
+      ],
+      limit: 1,
+      offset: 0,
+    })
+    .then((response) => response.pagination?.total ?? response.data.length)
+    .catch(() => 0);
+  if (drafts > 0) {
+    const of = drafts === 1 ? "1 of your drafts is" : `${drafts} of your drafts are`;
+    notes.push(action === "archive" ? `${of} directly below it and ${drafts === 1 ? "is" : "are"} archived with it.` : `${of} directly below it. Outline does not move drafts to the trash with it, so they stay drafts.`);
   }
   const links = await context.client
     .post<OutlineDocument[]>("documents.list", { backlinkDocumentId: document.id, limit: 5, offset: 0 })
@@ -34,9 +61,23 @@ async function impact(document: OutlineDocument, context: ToolContext): Promise<
     .catch(() => undefined);
   if (links && links.total > 0) {
     const examples = links.examples.map((linking) => `[${shortId(linking)}] ${displayTitle(linking.title)}`).join(", ");
-    notes.push(`${plural(links.total, "document")} ${links.total === 1 ? "links" : "link"} to it: ${examples}${links.total > links.examples.length ? ", …" : ""}. Those links will lead to an archived or deleted document.`);
+    notes.push(`${plural(links.total, "published document")} ${links.total === 1 ? "links" : "link"} to it: ${examples}${links.total > links.examples.length ? ", …" : ""}. Those links will lead to an archived or deleted document.`);
   }
-  return notes;
+  return { notes, below };
+}
+
+/** How to undo the action. Outline restores the documents below an archived document, but not those below a trashed one. */
+function undo(document: OutlineDocument, action: Input["action"], below: NavigationNode[]): string[] {
+  const restore = `organize_document with action "restore" and document ${shortId(document)}`;
+  if (action === "archive" || below.length === 0) {
+    return [`To undo: ${restore}.${action === "trash" ? " Outline deletes it permanently after 30 days in the trash." : ""}`];
+  }
+  const listed = below.slice(0, MAX_LISTED).map((node) => shortId(node)).join(", ");
+  const more = below.length > MAX_LISTED ? `, and ${below.length - MAX_LISTED} more (see them in Outline's trash)` : "";
+  return [
+    `To undo: ${restore}, then restore each document below it in this order, because Outline does not restore them with it: ${listed}${more}.`,
+    "Outline deletes documents permanently after 30 days in the trash.",
+  ];
 }
 
 async function run(input: Input, context: ToolContext): Promise<string> {
@@ -52,7 +93,7 @@ async function run(input: Input, context: ToolContext): Promise<string> {
   if (input.action === "archive" && status === "draft") {
     throw new ToolInputError(`${name} is a draft, and Outline archives only published documents. Use action "trash" for a draft.`);
   }
-  const notes = await impact(document, context);
+  const { notes, below } = await impact(document, input.action, context);
 
   if (input.dry_run) {
     const what = `Dry run: nothing was changed. ${input.action === "archive" ? "Archiving" : "Moving to the trash"} ${name}`;
@@ -63,7 +104,7 @@ async function run(input: Input, context: ToolContext): Promise<string> {
   return [
     `${input.action === "archive" ? "Archived" : "Moved to the trash:"} ${name}.`,
     ...notes,
-    `To undo: organize_document with action "restore" and document ${shortId(document)}.`,
+    ...undo(document, input.action, below),
   ].join("\n");
 }
 
@@ -73,7 +114,7 @@ export const registerArchiveOrTrashDocument: ToolRegistrar = (server, context) =
     {
       title: "Archive or trash document",
       description:
-        "Archives a document or moves it to the trash, together with the documents below it. Both can be undone. Use dry_run first to see what is affected. Never deletes permanently.",
+        "Archives a document or moves it to the trash, together with the published documents below it. Use dry_run first to see what is affected. It never deletes permanently itself, but Outline empties the trash after 30 days.",
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
       inputSchema,
     },

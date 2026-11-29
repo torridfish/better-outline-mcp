@@ -15,7 +15,10 @@ function run(args: Record<string, unknown>, target = guitar, routes: Record<stri
     {
       ...workspaceRoutes,
       "/api/documents.info": () => target,
-      "/api/documents.list": () => jsonResponse(200, { data: [document({ urlId: "Linker0001", title: "index" })], pagination: { total: 3 } }),
+      "/api/documents.list": (body: { backlinkDocumentId?: string }) =>
+        body.backlinkDocumentId
+          ? jsonResponse(200, { data: [document({ urlId: "Linker0001", title: "index" })], pagination: { total: 3 } })
+          : jsonResponse(200, { data: [], pagination: { total: 0 } }),
       "/api/documents.archive": record("archive"),
       "/api/documents.delete": record("delete"),
       ...routes,
@@ -41,7 +44,7 @@ describe("archive_or_trash_document", () => {
       [
         "Dry run: nothing was changed. Archiving [mKdTAojAQw] guitar also affects:",
         "- 2 published documents below it go with it.",
-        "- 3 documents link to it: [Linker0001] index, …. Those links will lead to an archived or deleted document.",
+        "- 3 published documents link to it: [Linker0001] index, …. Those links will lead to an archived or deleted document.",
       ].join("\n"),
     );
     expect(calls).toHaveLength(0);
@@ -59,6 +62,33 @@ describe("archive_or_trash_document", () => {
     expect(text.split("\n")[0]).toBe("Archived [mKdTAojAQw] guitar.");
     expect(text.split("\n").at(-1)).toBe('To undo: organize_document with action "restore" and document mKdTAojAQw.');
     expect(calls).toEqual([{ endpoint: "archive", body: { id: ids.guitar, reason: "outdated" } }]);
+  });
+
+  it("lists the documents below a trashed document to restore one by one, and names the 30 days", async () => {
+    const { calls, result } = run({ action: "trash" });
+    const lines = (await result).text.split("\n");
+    expect(lines[0]).toBe("Moved to the trash: [mKdTAojAQw] guitar.");
+    expect(lines.at(-2)).toBe('To undo: organize_document with action "restore" and document mKdTAojAQw, then restore each document below it in this order, because Outline does not restore them with it: xx1Ea07nhJ, cOEBRahSNV.');
+    expect(lines.at(-1)).toBe("Outline deletes documents permanently after 30 days in the trash.");
+    expect(calls).toEqual([{ endpoint: "delete", body: { id: ids.guitar } }]);
+  });
+
+  it("names the drafts directly below it, which archive takes along and trash leaves", async () => {
+    const drafts = {
+      "/api/documents.list": (body: { backlinkDocumentId?: string; filters?: unknown[] }) => {
+        if (body.backlinkDocumentId) {
+          return jsonResponse(200, { data: [], pagination: { total: 0 } });
+        }
+        expect(body.filters).toEqual([
+          { field: "parentDocumentId", operator: "eq", value: ids.guitar },
+          { field: "archivedAt", operator: "isNull" },
+          { field: "publishedAt", operator: "isNull" },
+        ]);
+        return jsonResponse(200, { data: [], pagination: { total: 2 } });
+      },
+    };
+    expect((await run({ action: "archive", dry_run: true }, guitar, drafts).result).text).toContain("- 2 of your drafts are directly below it and are archived with it.");
+    expect((await run({ action: "trash", dry_run: true }, guitar, drafts).result).text).toContain("- 2 of your drafts are directly below it. Outline does not move drafts to the trash with it, so they stay drafts.");
   });
 
   it("moves a draft to the trash", async () => {

@@ -29,6 +29,27 @@ describe.skipIf(!liveEnabled)("archive_or_trash_document and delete_collection a
     }
   });
 
+  it("lists the child of a trashed parent, which a restore of the parent does not bring back", async () => {
+    const parent = await createTestDocument("trash parent", "Parent.");
+    const child = await api<{ id: string; urlId: string }>("documents.create", { parentDocumentId: parent.id, title: "better-outline-mcp live test: trash child", publish: true });
+    try {
+      const trashed = await liveTool("archive_or_trash_document", { document: parent.urlId, action: "trash" });
+      expect(trashed.isError, trashed.text).toBe(false);
+      expect(trashed.text).toContain(`then restore each document below it in this order, because Outline does not restore them with it: ${child.urlId}.`);
+      expect(trashed.text).toContain("30 days");
+
+      expect((await liveTool("organize_document", { action: "restore", document: parent.urlId })).isError).toBe(false);
+      expect((await api<{ deletedAt: string | null }>("documents.info", { id: child.id })).deletedAt).not.toBeNull();
+      expect((await liveTool("organize_document", { action: "restore", document: child.urlId })).isError).toBe(false);
+      const restored = await api<{ deletedAt: string | null; parentDocumentId: string | null }>("documents.info", { id: child.id });
+      expect(restored.deletedAt).toBeNull();
+      expect(restored.parentDocumentId).toBe(parent.id);
+    } finally {
+      await api("documents.delete", { id: child.id }).catch(() => undefined);
+      await parent.trash().catch(() => undefined);
+    }
+  });
+
   it("counts a real collection in a dry run and changes nothing", async () => {
     const list = (await liveTool("browse_collections")).text;
     const match = /^\[([A-Za-z0-9]+)\] (?!.*\| personal)/m.exec(list);
