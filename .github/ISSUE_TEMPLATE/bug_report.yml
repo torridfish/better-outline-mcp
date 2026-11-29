@@ -1,0 +1,80 @@
+name: Bug report
+description: A tool or the server does something wrong.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not paste access tokens, API keys, or private document content. Replace them with placeholders.
+  - type: input
+    id: version
+    attributes:
+      label: better-outline-mcp version
+      description: The release tag or the commit, for example v0.1.0.
+    validations:
+      required: true
+  - type: input
+    id: outline
+    attributes:
+      label: Outline version
+      placeholder: "1.13.0"
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: MCP client and model
+      placeholder: "Claude Code with Claude Opus 5.5"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Tool or area
+      options:
+        - search_documents
+        - browse_collections
+        - read_document
+        - list_comments
+        - read_history
+        - list_templates
+        - list_users
+        - edit_document
+        - create_document
+        - organize_document
+        - write_comment
+        - manage_collection
+        - upload_attachment
+        - archive_or_trash_document
+        - delete_collection
+        - Sign-in or connection
+        - Setup or deployment
+    validations:
+      required: true
+  - type: textarea
+    id: input
+    attributes:
+      label: Tool input
+      description: The arguments of the tool call, as JSON. For a sign-in or setup problem, the steps that you did.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Tool output
+      description: The text that the tool returned, or the error message. For the server, the relevant lines of its log.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: outline-state
+    attributes:
+      label: Outline state
+      description: Anything about the document or collection that matters, for example "the document is a draft" or "the user is a viewer".

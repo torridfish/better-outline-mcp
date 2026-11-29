@@ -44,6 +44,10 @@ For more details, please refer to [docs/interface-changes.md](docs/interface-cha
 
 See [docs/self-hosting.md](docs/self-hosting.md) for the requirements, the configuration, the setup with Docker Compose or Node.js, reverse proxy examples (cloudflared, nginx, Caddy), and troubleshooting.
 
+## Report a problem
+
+Open an [issue](https://github.com/torridfish/better-outline-mcp/issues/new/choose) and choose a template: "Bug report" when a tool does something wrong, "Tool feedback" when an agent finds a tool hard to use. Give the version, the tool input and the tool output. Do not paste access tokens or private document content.
+
 ## Development
 
 ```bash
