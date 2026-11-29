@@ -54,29 +54,75 @@ describe("organize_document", () => {
   });
 
   it("refuses to move a draft, and a document below itself", async () => {
-    expect((await run({ action: "move", collection: "Sch00lAbcd" }, draft).result).text).toMatch(/is a draft\. Only published documents can be moved; use "publish"/);
+    expect((await run({ action: "move", collection: "Sch00lAbcd" }, draft).result).text).toBe('[cOEBRahSNV] plan is a draft. Only published documents can be moved; use "publish" with collection or parent for a draft.');
     const self = run({ action: "move", parent: "mKdTAojAQw" }, parentDoc);
     expect((await self.result).text).toBe("A document cannot be moved below itself.");
   });
 
-  it("publishes a draft in a collection, and below a parent with a move", async () => {
+  it("moves a draft to the new place first, then publishes it", async () => {
     const inCollection = run({ action: "publish", collection: "D2vpoD4pxc" }, draft);
     expect((await inCollection.result).text).toBe('Published [cOEBRahSNV] plan in the collection "music".');
-    expect(inCollection.calls).toEqual([{ endpoint: "update", body: { id: ids.day, publish: true, collectionId: ids.music } }]);
+    expect(inCollection.calls).toEqual([
+      { endpoint: "move", body: { id: ids.day, collectionId: ids.music } },
+      { endpoint: "update", body: { id: ids.day, publish: true } },
+    ]);
 
     const below = run({ action: "publish", parent: "mKdTAojAQw" }, draft);
     await below.result;
-    expect(below.calls.map((c) => c.endpoint)).toEqual(["update", "move"]);
+    expect(below.calls.map((c) => c.endpoint)).toEqual(["move", "update"]);
+  });
+
+  it("publishes in place without a target, and skips the update when the move already published it", async () => {
+    const inPlace = run({ action: "publish" }, draft);
+    await inPlace.result;
+    expect(inPlace.calls).toEqual([{ endpoint: "update", body: { id: ids.day, publish: true } }]);
+
+    const personal = { id: "p-uuid", url: "", urlId: "Personal00", name: "Personal", ownerId: ids.user };
+    const movedPublished = run({ action: "publish", collection: "personal" }, draft, {
+      "/api/collections.list": () => [...collections, personal],
+      "/api/documents.move": () => ({ documents: [{ ...draft, publishedAt: "2026-11-29T00:00:00Z" }] }),
+    });
+    expect((await movedPublished.result).text).toBe("Published [cOEBRahSNV] plan in the personal collection.");
+    expect(movedPublished.calls).toHaveLength(0);
+  });
+
+  it("keeps the order of move and says so when publishing fails after the move", async () => {
+    const { result } = run({ action: "publish", collection: "D2vpoD4pxc" }, draft, { "/api/documents.update": () => jsonResponse(500, { error: "x", message: "boom" }) });
+    expect((await result).text).toBe('[cOEBRahSNV] plan was moved in the collection "music", but publishing it failed (boom). It is still a draft there.');
+  });
+
+  it("refuses a draft parent before any change", async () => {
+    const { calls, result } = run({ action: "publish", parent: "mKdTAojAQw" }, draft, { "/api/documents.info": (body: { id: string }) => (body.id === "mKdTAojAQw" ? { ...parentDoc, publishedAt: null } : draft) });
+    expect((await result).text).toBe("The parent [mKdTAojAQw] guitar is a draft, and Outline does not allow documents below a draft. Publish it first, or choose another parent.");
+    expect(calls).toHaveLength(0);
+  });
+
+  it("corrects a position after the current one within the same parent", async () => {
+    // guitar's children are [note]; give it a second child to move.
+    const tree = [{ id: ids.guitar, url: "/doc/guitar-mKdTAojAQw", title: "guitar", children: [{ id: ids.day, url: "", title: "a", children: [] }, { id: "b", url: "", title: "b", children: [] }, { id: "c", url: "", title: "c", children: [] }] }];
+    const { calls, result } = run({ action: "move", parent: "mKdTAojAQw", position: 1 }, document({ parentDocumentId: ids.guitar }), { "/api/collections.documents": () => tree });
+    await result;
+    expect(calls[0]!.body).toMatchObject({ index: 2 });
+  });
+
+  it("refuses to duplicate an archived document, and an empty title", async () => {
+    expect((await run({ action: "duplicate" }, archived).result).text).toBe('[cOEBRahSNV] old is archived. Use "restore" first.');
+    expect((await run({ action: "duplicate", title: "  " }).result).text).toBe("title must not be empty. Omit it to keep the original title.");
+  });
+
+  it("explains a restore whose original collection is gone", async () => {
+    const { result } = run({ action: "restore" }, trashed, { "/api/documents.restore": () => jsonResponse(400, { error: "invalid_request", message: "Unable to restore, the collection may have been deleted or archived" }) });
+    expect((await result).text).toMatch(/cannot go back to its original place: its collection was deleted or archived\. Give collection/);
   });
 
   it("refuses to publish a document that is not a draft, or a draft without a place", async () => {
-    expect((await run({ action: "publish" }).result).text).toBe("[cOEBRahSNV] 2026-11-28 is not a draft (it is published).");
+    expect((await run({ action: "publish" }).result).text).toBe("[cOEBRahSNV] 2026-11-28 is published. Only a draft can be published.");
     expect((await run({ action: "publish" }, document({ publishedAt: null, collectionId: null, parentDocumentId: null })).result).text).toMatch(/has no place yet\. Give collection or parent/);
   });
 
   it("unpublishes a published document", async () => {
     const { calls, result } = run({ action: "unpublish" });
-    expect((await result).text).toBe("Unpublished [cOEBRahSNV] 2026-11-28: it is a draft now, which only its author sees.");
+    expect((await result).text).toBe("Unpublished [cOEBRahSNV] 2026-11-28: it is a draft now, owned by the user, and its public share links no longer work.");
     expect(calls[0]).toEqual({ endpoint: "unpublish", body: { id: ids.day } });
   });
 
@@ -93,7 +139,7 @@ describe("organize_document", () => {
     const intoSchool = run({ action: "restore", collection: "Sch00lAbcd" }, archived);
     expect((await intoSchool.result).text).toMatch(/^Restored \[cOEBRahSNV\] old from the archive/);
     expect(intoSchool.calls[0]!.body).toEqual({ id: ids.day, collectionId: ids.school });
-    expect((await run({ action: "restore" }).result).text).toMatch(/is not archived or in the trash \(it is published\)\. To go back to an older revision/);
+    expect((await run({ action: "restore" }).result).text).toMatch(/is published\. To go back to an older revision/);
   });
 
   it("duplicates with a title and children, into a place", async () => {

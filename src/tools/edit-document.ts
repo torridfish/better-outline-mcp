@@ -83,7 +83,8 @@ export function uniqueContext(text: string, start: number, end: number): { from:
   let to = end;
   const previousBreak = text.lastIndexOf("\n\n", start - 1);
   const blockStart = previousBreak < 0 ? 0 : Math.min(start, previousBreak + 2);
-  const nextBreak = text.indexOf("\n\n", end);
+  // A blank line that starts at the last character of the occurrence also ends its block.
+  const nextBreak = text.indexOf("\n\n", end > start && text[end - 1] === "\n" ? end - 1 : end);
   const blockEnd = nextBreak < 0 ? text.length : Math.max(end, nextBreak);
 
   if (!isFirst(from, to)) {
@@ -361,8 +362,12 @@ async function edit(input: Input, context: ToolContext): Promise<{ text: string;
           throw new Stopped(`edit ${index + 1} no longer matches the saved text: old_text ${found.length === 0 ? "was not found" : `occurs ${found.length} times`}.`);
         }
         // Replace from the last occurrence to the first, each time in the text that Outline saved last. Text that a
-        // replacement adds (also an old_text inside new_text, and table padding that Outline changes) lies after the
-        // occurrences that are left, so the occurrences that are left are always the first `left` ones.
+        // replacement adds (also an old_text inside new_text) lies after the occurrences that are left, so these stay
+        // the first `left` ones, as long as Outline does not change the text before the replaced occurrence. Outline
+        // can (for example when a replacement splits a markdown mark of the same paragraph), so each count is checked.
+        if (found.length > MAX_REPLACEMENTS) {
+          throw new Stopped(`edit ${index + 1} now matches ${found.length} times in the saved text; one edit replaces at most ${MAX_REPLACEMENTS}.`);
+        }
         let left = item.replace_all ? found.length : 1;
         while (left > 0) {
           const now = occurrences(text, item.old_text);
@@ -377,6 +382,10 @@ async function edit(input: Input, context: ToolContext): Promise<{ text: string;
           }
           applied++;
           left--;
+          if ((current.text ?? "") === text) {
+            // Outline formatted the replacement back into the old text, for example "- " into "* ".
+            throw new Stopped(`Outline saved edit ${index + 1} unchanged: it writes the new text in the same form as old_text.`);
+          }
           text = current.text ?? "";
         }
       }
@@ -421,7 +430,7 @@ async function edit(input: Input, context: ToolContext): Promise<{ text: string;
   }
   if (crossed.length > 0) {
     lines.push(
-      `The block at line ${crossed.join(", ")} has the same text as an earlier block, so the change also reached into a neighbor block, which Outline rewrote: inline comments in that block can be lost.`,
+      `The block at line ${[...new Set(crossed)].sort((a, b) => a - b).join(", ")} has the same text as an earlier block, so the change also reached into a neighbor block, which Outline rewrote: inline comments in that block can be lost.`,
     );
   }
   if (mode !== "title") {

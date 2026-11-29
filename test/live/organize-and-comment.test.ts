@@ -80,3 +80,54 @@ describe.skipIf(!liveEnabled)("organize_document and write_comment against a rea
     }
   });
 });
+
+describe.skipIf(!liveEnabled)("organize_document regressions found against the real Outline", () => {
+  it("publishes a draft below a new parent, not at its old place", async () => {
+    const oldParent = await createTestDocument("old parent", "Old.");
+    const newParent = await createTestDocument("new parent", "New.");
+    const draft = await api<{ id: string; urlId: string }>("documents.create", { parentDocumentId: oldParent.id, title: "better-outline-mcp live test: draft below old", publish: false });
+    try {
+      const result = await liveTool("organize_document", { action: "publish", document: draft.urlId, parent: newParent.urlId });
+      expect(result.isError, result.text).toBe(false);
+      const after = await api<{ parentDocumentId: string | null; publishedAt: string | null }>("documents.info", { id: draft.id });
+      expect(after.parentDocumentId).toBe(newParent.id);
+      expect(after.publishedAt).not.toBeNull();
+    } finally {
+      await api("documents.delete", { id: draft.id }).catch(() => undefined);
+      await newParent.trash().catch(() => undefined);
+      await oldParent.trash().catch(() => undefined);
+    }
+  });
+
+  it("moves a document to the position that was asked for, within the same parent", async () => {
+    const parent = await createTestDocument("position parent", "P.");
+    const children: Array<{ id: string; urlId: string }> = [];
+    try {
+      for (const title of ["A", "B", "C"]) {
+        children.push(await api("documents.create", { parentDocumentId: parent.id, title: `better-outline-mcp live test: ${title}`, publish: true }));
+      }
+      const order = async () => {
+        const info = await api<{ collectionId: string }>("documents.info", { id: parent.id });
+        const find = (nodes: Array<{ id: string; children: unknown[] }>): Array<{ id: string }> | undefined => {
+          for (const node of nodes) {
+            if (node.id === parent.id) return node.children as Array<{ id: string }>;
+            const inner = find(node.children as Array<{ id: string; children: unknown[] }>);
+            if (inner) return inner;
+          }
+          return undefined;
+        };
+        return find(await api("collections.documents", { id: info.collectionId }))!.map((node) => node.id);
+      };
+      const before = await order();
+      const first = before[0]!;
+      const result = await liveTool("organize_document", { action: "move", document: first, parent: parent.urlId, position: 1 });
+      expect(result.isError, result.text).toBe(false);
+      expect((await order()).indexOf(first)).toBe(1);
+    } finally {
+      for (const child of children) {
+        await api("documents.delete", { id: child.id }).catch(() => undefined);
+      }
+      await parent.trash().catch(() => undefined);
+    }
+  });
+});

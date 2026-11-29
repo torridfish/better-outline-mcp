@@ -36,7 +36,7 @@ const inputSchema = z.object({
   children: z
     .array(childSchema)
     .optional()
-    .describe(`Documents to create below the new document, each with title, text and its own children. At most ${MAX_DOCUMENTS} documents in one call, counted with the first.`),
+    .describe(`Documents to create below the new document, each with title, text and its own children, three levels deep. At most ${MAX_DOCUMENTS} documents in one call, counted with the first.`),
 });
 
 type Input = z.infer<typeof inputSchema>;
@@ -136,6 +136,9 @@ async function create(input: Input, context: ToolContext): Promise<{ text: strin
   const resolve = async (node: Node): Promise<Node> => {
     // The root was split above; splitting it again would remove a second heading.
     const split = node === rootInput ? { title: node.title, text: node.text } : splitTitle(node.title, node.text);
+    if (node !== rootInput && node.title !== undefined && node.title.trim() === "") {
+      throw new ToolInputError("A child title must not be empty. Omit it to take the title from a level 1 heading of its text.");
+    }
     if (!split.title?.trim() && node !== rootInput) {
       throw new ToolInputError("Each child needs a title, or text that starts with a level 1 heading.");
     }

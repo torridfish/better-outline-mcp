@@ -260,6 +260,17 @@ describe("edit_document replace_all against formatting changes", () => {
   });
 });
 
+describe("edit_document stops instead of repeating", () => {
+  it("stops when Outline saves a replacement unchanged", async () => {
+    const fake = new FakeDocument("* one\n* two");
+    fake.normalize = (text) => text.replace(/^- /gm, "* ");
+    const result = await edit(fake, { edits: [{ old_text: "* ", new_text: "- ", replace_all: true }] });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/Outline saved edit 1 unchanged: it writes the new text in the same form as old_text\./);
+    expect(fake.updates).toHaveLength(1);
+  });
+});
+
 describe("uniqueContext", () => {
   it("returns the occurrence when it is the first one", () => {
     expect(uniqueContext("a b a", 0, 1)).toEqual({ from: 0, to: 1, crossesBlocks: false });
@@ -285,6 +296,15 @@ describe("uniqueContext", () => {
     const range = uniqueContext(text, start, text.length);
     expect(text.indexOf(text.slice(range.from, range.to))).toBe(range.from);
     expect(range.crossesBlocks).toBe(true);
+  });
+
+  it("ends the block at a blank line that starts at the last character of the occurrence", () => {
+    const text = "foo\n\nbar\n\nfoo\n\nbaz";
+    const range = uniqueContext(text, 10, 14);
+    // The block of the occurrence ends at the blank line, so a unique range is found by reaching into the blank
+    // line before it, not by taking the next block whole.
+    expect(text.slice(range.from, range.to)).toBe("\nfoo\n");
+    expect(text.indexOf(text.slice(range.from, range.to))).toBe(range.from);
   });
 
   it("reaches into the next block when that adds less than the earlier blocks", () => {
