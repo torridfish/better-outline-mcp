@@ -1,26 +1,28 @@
 import { z } from "zod";
-import { diffLines, unifiedDiff } from "../outline/diff.js";
+import { blockDiff, diffLines, unifiedDiff } from "../outline/diff.js";
 import { isUuid } from "../outline/ids.js";
 import { splitLines } from "../outline/markdown.js";
 import type { OutlineDocument, OutlineUserRef } from "../outline/types.js";
 import { shortId } from "../outline/workspace.js";
-import { displayTitle, plural, truncate } from "./format.js";
+import { displayTitle, OUTPUT_UNITS, plural, textCost, truncate } from "./format.js";
 import { guarded, ok, ToolInputError } from "./result.js";
 import type { ToolContext, ToolRegistrar } from "./types.js";
 
-/** Upper limit for the diff in one result, in characters. */
-export const MAX_DIFF_CHARS = 30_000;
 /** Upper limit for the number of revisions that are read to find a starting point. */
 const MAX_REVISIONS = 500;
+const MAX_LIST = 100;
 
 export interface OutlineRevision {
   id: string;
   documentId: string;
   title: string;
+  /** An emoji icon. Outline writes it before the title in the markdown of a revision. */
+  icon?: string | null;
   name?: string | null;
   createdAt: string;
   createdBy?: OutlineUserRef | null;
   createdById?: string;
+  collaborators?: OutlineUserRef[];
   /** Markdown with the title as a level 1 heading. Only `revisions.info` returns it. */
   text?: string;
 }
@@ -34,10 +36,29 @@ const inputSchema = z.object({
       'Show the changes from this point to the current document as a diff. One of: a revision id from an earlier result, an ISO 8601 date or date-time with offset ("2026-11-28", "2026-11-28T09:00:00+08:00"), or "my_last_edit" (the changes that others made after the last edit of the user). Omit to list the revisions.',
     ),
   until: z.string().optional().describe("End the diff at this revision id instead of the current document. Needs since."),
-  limit: z.coerce.number().int().min(1).max(100).optional().describe("Without since: the maximum number of revisions to list. Default 20."),
+  limit: z.coerce.number().int().min(1).max(MAX_LIST).optional().describe("Without since: the maximum number of revisions to list. Default 20."),
 });
 
 type Input = z.infer<typeof inputSchema>;
+
+type Since = { kind: "mine" } | { kind: "revision"; id: string } | { kind: "time"; time: number; text: string };
+
+const DATE = z.iso.date();
+const DATE_TIME = z.iso.datetime({ offset: true });
+
+/** Checks the form of since before any API call. */
+function parseSince(value: string): Since {
+  if (value === "my_last_edit") {
+    return { kind: "mine" };
+  }
+  if (isUuid(value)) {
+    return { kind: "revision", id: value.toLowerCase() };
+  }
+  if (DATE.safeParse(value).success || DATE_TIME.safeParse(value).success) {
+    return { kind: "time", time: Date.parse(value), text: value };
+  }
+  throw new ToolInputError(`since "${value}" is not valid. Give a revision id, an ISO 8601 date or date-time with offset, or "my_last_edit".`);
+}
 
 /** "2026-11-29 04:37 UTC" */
 function timestamp(value: string): string {
@@ -45,120 +66,184 @@ function timestamp(value: string): string {
   return Number.isNaN(date.getTime()) ? "?" : `${date.toISOString().slice(0, 16).replace("T", " ")} UTC`;
 }
 
+const personName = (user: OutlineUserRef | null | undefined) => (user?.name ? displayTitle(user.name) : "unknown");
+
 function revisionLine(revision: OutlineRevision): string {
   const name = revision.name ? ` | named "${truncate(revision.name, 60)}"` : "";
-  return `${revision.id} | ${timestamp(revision.createdAt)} | ${revision.createdBy?.name ? displayTitle(revision.createdBy.name) : "unknown"}${name}`;
+  return `${revision.id} | ${timestamp(revision.createdAt)} | ${personName(revision.createdBy)}${name}`;
 }
 
 /**
  * The text of a revision without its title heading: Outline renders a revision with the title as
- * "# Title" on the first line, and the document text of `documents.info` has no title.
+ * "# Title" (or "# <emoji> Title" for an emoji icon) on the first line, and the document text of
+ * `documents.info` has no title.
  */
-export function revisionBody(revision: Pick<OutlineRevision, "text" | "title">): string {
+export function revisionBody(revision: Pick<OutlineRevision, "text" | "title" | "icon">): string {
   const text = revision.text ?? "";
   const lines = text.split("\n");
-  if (lines[0]?.startsWith("# ") && lines[0].slice(2).trim() === (revision.title ?? "").trim()) {
-    return lines.slice(lines[1] === "" ? 2 : 1).join("\n");
+  const first = lines[0] ?? "";
+  if (first === "#" || first.startsWith("# ")) {
+    const heading = first.slice(1).trim();
+    const title = (revision.title ?? "").trim();
+    const withIcon = revision.icon ? `${revision.icon} ${title}`.trim() : undefined;
+    if (heading === title || heading === withIcon) {
+      return lines.slice(lines[1] === "" ? 2 : 1).join("\n");
+    }
   }
   return text;
 }
 
-const DATE = z.iso.date();
-const DATE_TIME = z.iso.datetime({ offset: true });
-
 async function listRevisions(document: OutlineDocument, input: Input, context: ToolContext): Promise<string> {
   const limit = input.limit ?? 20;
-  const response = await context.client.post<OutlineRevision[]>("revisions.list", { documentId: document.id, limit, offset: 0 });
+  const response = await context.client.post<OutlineRevision[]>("revisions.list", { documentId: document.id, sort: "createdAt", direction: "DESC", limit, offset: 0 });
   const revisions = response.data;
   const name = `[${shortId(document)}] ${displayTitle(document.title)} | current rev ${document.revision}`;
   if (revisions.length === 0) {
     return `${name}\nNo saved revisions.`;
   }
-  return [
-    name,
-    `${plural(revisions.length, "revision")}, newest first${revisions.length === limit ? `: more may exist, raise limit to see them` : ""}. Give one id as since to see what changed after it.`,
-    ...revisions.map(revisionLine),
-  ].join("\n");
-}
-
-/** Finds the revision that starts the range. Revisions are read newest first, up to MAX_REVISIONS. */
-async function findStart(document: OutlineDocument, since: string, context: ToolContext): Promise<{ revision: OutlineRevision; newer: OutlineRevision[] }> {
-  const all = await context.client.list<OutlineRevision>("revisions.list", { documentId: document.id }, MAX_REVISIONS);
-  let index: number;
-  if (since === "my_last_edit") {
-    index = all.findIndex((revision) => (revision.createdById ?? revision.createdBy?.id) === context.user.id);
-    if (index < 0) {
-      throw new ToolInputError(`The user has no saved revision in the last ${plural(all.length, "revision")} of this document. Give a date or a revision id as since.`);
-    }
-  } else if (isUuid(since)) {
-    index = all.findIndex((revision) => revision.id === since.toLowerCase());
-    if (index < 0) {
-      throw new ToolInputError(`The revision ${since} is not one of the last ${plural(all.length, "revision")} of this document. Call read_history without since to list the revision ids.`);
-    }
-  } else if (DATE.safeParse(since).success || DATE_TIME.safeParse(since).success) {
-    const time = Date.parse(since);
-    // The state at that time: the newest revision that is not newer than the time.
-    index = all.findIndex((revision) => Date.parse(revision.createdAt) <= time);
-    if (index < 0) {
-      throw new ToolInputError(`No saved revision is older than ${since}${all.length >= MAX_REVISIONS ? ` among the last ${MAX_REVISIONS} revisions` : ""}. Give a later time.`);
-    }
-  } else {
-    throw new ToolInputError(`since "${since}" is not valid. Give a revision id, an ISO 8601 date or date-time with offset, or "my_last_edit".`);
+  let more = "";
+  if (revisions.length === limit) {
+    more = limit < MAX_LIST ? ": more may exist, raise limit to see them" : `: only the newest ${MAX_LIST} are listed; give a date as since to compare with an older state`;
   }
-  return { revision: all[index]!, newer: all.slice(0, index) };
+  return [name, `${plural(revisions.length, "revision")}, newest first${more}. Give one id as since to see what changed after it.`, ...revisions.map(revisionLine)].join("\n");
 }
 
-async function showDiff(document: OutlineDocument, input: Input, context: ToolContext): Promise<string> {
-  const since = input.since!.trim();
-  const { revision: start, newer } = await findStart(document, since, context);
-
-  let endText: string;
-  let endTitle: string;
-  let endLabel: string;
-  let inRange = newer;
-  const until = input.until?.trim();
-  if (until) {
-    if (!isUuid(until)) {
-      throw new ToolInputError(`until "${until}" is not a revision id. Give a revision id from an earlier result, or omit until to compare with the current document.`);
+/**
+ * Finds the revision that starts the range. Revisions are read newest first, one page at a time,
+ * and reading stops when the start is found.
+ * @returns the start revision and the newer revisions, newest first.
+ */
+async function findStart(document: OutlineDocument, since: Since, context: ToolContext): Promise<{ revision: OutlineRevision; newer: OutlineRevision[] }> {
+  const read: OutlineRevision[] = [];
+  const matches = (revision: OutlineRevision): boolean => {
+    switch (since.kind) {
+      case "mine":
+        return (revision.createdById ?? revision.createdBy?.id) === context.user.id;
+      case "revision":
+        return revision.id === since.id;
+      case "time":
+        // The state at that time: the newest revision that is not newer than the time.
+        return Date.parse(revision.createdAt) <= since.time;
     }
-    const index = newer.findIndex((revision) => revision.id === until.toLowerCase());
+  };
+  while (read.length < MAX_REVISIONS) {
+    const page = await context.client.post<OutlineRevision[]>("revisions.list", { documentId: document.id, sort: "createdAt", direction: "DESC", limit: 100, offset: read.length });
+    for (const revision of page.data) {
+      if (matches(revision)) {
+        return { revision, newer: read };
+      }
+      read.push(revision);
+    }
+    if (page.data.length < 100) {
+      break;
+    }
+  }
+
+  switch (since.kind) {
+    case "mine":
+      throw new ToolInputError(`The user has no saved revision in the last ${plural(read.length, "revision")} of this document. Give a date or a revision id as since.`);
+    case "revision": {
+      // An older revision: load it directly and check that it belongs to this document.
+      const revision = await context.client
+        .post<OutlineRevision>("revisions.info", { id: since.id })
+        .then((response) => response.data)
+        .catch(() => undefined);
+      if (!revision || revision.documentId !== document.id) {
+        throw new ToolInputError(`The revision ${since.id} is not a revision of this document. Call read_history without since to list the revision ids.`);
+      }
+      return { revision, newer: read };
+    }
+    case "time":
+      throw new ToolInputError(`No saved revision is older than ${since.text}${read.length >= MAX_REVISIONS ? ` among the last ${MAX_REVISIONS} revisions` : ""}. Give a later time.`);
+  }
+}
+
+/** Takes whole diff lines until the shared output limit. */
+function limitDiff(diff: string): { text: string; cut: boolean } {
+  const lines = diff.split("\n");
+  const kept: string[] = [];
+  let cost = 0;
+  for (const line of lines) {
+    const lineCost = textCost(line) + 1;
+    if (kept.length > 0 && cost + lineCost > OUTPUT_UNITS) {
+      return { text: kept.join("\n"), cut: true };
+    }
+    kept.push(line);
+    cost += lineCost;
+  }
+  return { text: kept.join("\n"), cut: false };
+}
+
+async function showDiff(document: OutlineDocument, since: Since, until: string | undefined, context: ToolContext): Promise<string> {
+  const head = `[${shortId(document)}] ${displayTitle(document.title)}`;
+
+  // Outline saves revisions on a schedule, so the current document can be newer than its newest revision.
+  // When the current state is the start, nothing changed after it.
+  if (!until) {
+    if (since.kind === "mine" && document.updatedBy?.id === context.user.id) {
+      return `${head}\nThe user made the latest edit of this document (${timestamp(document.updatedAt)}), so nothing changed after it.`;
+    }
+    if (since.kind === "time" && since.time >= Date.parse(document.updatedAt)) {
+      return `${head}\nThe document was last changed at ${timestamp(document.updatedAt)}, which is not after ${since.text}: nothing changed after it.`;
+    }
+  }
+
+  const { revision: start, newer } = await findStart(document, since, context);
+  let inRange = newer;
+  let endRequest: Promise<OutlineRevision> | undefined;
+  if (until) {
+    const index = newer.findIndex((revision) => revision.id === until);
     if (index < 0) {
       throw new ToolInputError(`The revision ${until} is not newer than the start revision ${start.id}. until must be a later revision of the same document.`);
     }
     inRange = newer.slice(index);
-    const end = (await context.client.post<OutlineRevision>("revisions.info", { id: until })).data;
-    endText = revisionBody(end);
-    endTitle = end.title;
-    endLabel = `revision ${end.id}`;
-  } else {
-    endText = document.text ?? "";
-    endTitle = document.title;
-    endLabel = `the current document (rev ${document.revision})`;
+    endRequest = context.client.post<OutlineRevision>("revisions.info", { id: newer[index]!.id }).then((response) => response.data);
   }
-  const startRevision = (await context.client.post<OutlineRevision>("revisions.info", { id: start.id })).data;
+  const [startRevision, end] = await Promise.all([
+    start.text !== undefined ? start : context.client.post<OutlineRevision>("revisions.info", { id: start.id }).then((response) => response.data),
+    endRequest,
+  ]);
   const startText = revisionBody(startRevision);
+  const endText = end ? revisionBody(end) : (document.text ?? "");
+  const endTitle = end ? end.title : document.title;
 
-  const header = [`[${shortId(document)}] ${displayTitle(document.title)}`, `Changes from revision ${start.id} (${timestamp(start.createdAt)}) to ${endLabel}.`];
-  const authors = [...new Set(inRange.map((revision) => (revision.createdBy?.name ? displayTitle(revision.createdBy.name) : "unknown")))];
-  header.push(inRange.length > 0 ? `${plural(inRange.length, "revision")} in between, by: ${authors.join(", ")}.` : "No saved revision in between: only changes that are not saved as a revision yet.");
+  const header = [head, `Changes from revision ${start.id} (${timestamp(start.createdAt)}) to ${end ? `revision ${end.id}` : `the current document (rev ${document.revision})`}.`];
+  const authors = new Set<string>();
+  for (const revision of inRange) {
+    authors.add(personName(revision.createdBy));
+    for (const collaborator of revision.collaborators ?? []) {
+      authors.add(personName(collaborator));
+    }
+  }
+  // Changes that are newer than the newest revision.
+  const newest = inRange[0] ?? start;
+  const unsaved = !end && Date.parse(document.updatedAt) > Date.parse(newest.createdAt) + 1000;
+  if (unsaved && document.updatedBy) {
+    authors.add(personName(document.updatedBy));
+  }
+  if (inRange.length > 0 || unsaved) {
+    const parts = [inRange.length > 0 ? `${plural(inRange.length, "revision")} in between` : "", unsaved ? `changes after the newest revision (${timestamp(document.updatedAt)})` : ""].filter(Boolean);
+    header.push(`${parts.join(" and ")}, by: ${[...authors].join(", ")}.`);
+  }
   if (startRevision.title !== endTitle) {
     header.push(`Title changed from "${displayTitle(startRevision.title)}" to "${displayTitle(endTitle)}".`);
   }
 
-  const lines = diffLines(splitLines(startText), splitLines(endText));
+  const oldLines = splitLines(startText);
+  const newLines = splitLines(endText);
+  let lines = diffLines(oldLines, newLines);
   if (!lines) {
-    return [...header, "The changes are too large to show as a diff. Give a later since, or read the document."].join("\n");
+    // Too many changes for the shortest diff: show the changed part as one block.
+    lines = blockDiff(oldLines, newLines);
+    header.push("The changes are large: the diff shows the whole changed part as removed and added lines.");
   }
   const diff = unifiedDiff(lines);
   if (diff === "") {
     return [...header, "The text did not change."].join("\n");
   }
   const note = 'Unified diff. "-" lines were removed, "+" lines were added, other lines are unchanged context. In "@@ -a,b +c,d @@", c is the line number in the newer text.';
-  if (diff.length > MAX_DIFF_CHARS) {
-    const cut = diff.slice(0, MAX_DIFF_CHARS);
-    return [...header, note, "---", cut.slice(0, cut.lastIndexOf("\n")), `(The diff stops here: it has ${diff.length} characters. Give a later since to see less.)`].join("\n");
-  }
-  return [...header, note, "---", diff].join("\n");
+  const limited = limitDiff(diff);
+  return [...header, note, "---", limited.text, ...(limited.cut ? ["(The diff stops here at the output limit. Give a later since to see less.)"] : [])].join("\n");
 }
 
 export const registerReadHistory: ToolRegistrar = (server, context) => {
@@ -173,15 +258,20 @@ export const registerReadHistory: ToolRegistrar = (server, context) => {
       inputSchema,
     },
     guarded(async (input: Input) => {
-      const since = input.since?.trim();
-      if (input.until?.trim() && !since) {
+      const sinceText = input.since?.trim();
+      const until = input.until?.trim();
+      if (until && !sinceText) {
         throw new ToolInputError("until needs since. Give since, or remove until.");
       }
-      if (since && input.limit !== undefined) {
+      if (sinceText && input.limit !== undefined) {
         throw new ToolInputError("limit applies to the list of revisions, not to a diff. Remove limit, or remove since.");
       }
+      if (until && !isUuid(until)) {
+        throw new ToolInputError(`until "${until}" is not a revision id. Give a revision id from an earlier result, or omit until to compare with the current document.`);
+      }
+      const since = sinceText ? parseSince(sinceText) : undefined;
       const document = await context.workspace.resolveDocument(input.document);
-      return ok(since ? await showDiff(document, input, context) : await listRevisions(document, input, context));
+      return ok(since ? await showDiff(document, since, until?.toLowerCase(), context) : await listRevisions(document, input, context));
     }),
   );
 };

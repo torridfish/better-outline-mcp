@@ -27,7 +27,7 @@ function mention(attrs: Record<string, unknown> = {}): string {
       return label || modelId;
     case "document":
     case "collection":
-      return label ? `${label} (${attrs.type} ${modelId})` : modelId;
+      return label ? (modelId ? `${label} (${attrs.type} ${modelId})` : label) : modelId;
     case "issue":
     case "pull_request":
     case "project":

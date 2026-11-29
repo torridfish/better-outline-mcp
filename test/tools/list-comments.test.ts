@@ -171,6 +171,8 @@ describe("list_comments", () => {
     const result = await list({ document: "cOEBRahSNV" }, [], routes);
     const calls = result.calls.filter((c) => c.url.endsWith("/api/comments.list"));
     expect(calls.at(-1)!.body).toMatchObject({ statusFilter: ["unresolved"] });
+    // The first read stopped after one page, because the total was too large.
+    expect(calls.filter((c) => !(c.body as { statusFilter?: unknown }).statusFilter)).toHaveLength(1);
     expect(result.text.split("\n")[0]).toBe("[cOEBRahSNV] 2026-11-28: 1500 comments, more than this tool reads: only the first 1000 unresolved comments are shown.");
     expect(result.text).toContain("Thread new | unresolved");
   });

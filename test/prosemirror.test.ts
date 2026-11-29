@@ -62,13 +62,13 @@ describe("prosemirrorToText", () => {
       type: "doc",
       content: [
         p(m({ type: "user", label: "Alice" }), t(" "), m({ type: "group", label: "@Team" }), t(" "), m({ type: "user", label: "" })),
-        p(m({ type: "document", label: "Design Doc", modelId: "d-1" }), t(" "), m({ type: "collection", label: "Eng", modelId: "c-1" })),
+        p(m({ type: "document", label: "Design Doc", modelId: "d-1" }), t(" "), m({ type: "collection", label: "Eng", modelId: "c-1" }), t(" "), m({ type: "document", label: "NoId" })),
         p(m({ type: "date", label: "", modelId: "2026-12-01" }), t(" "), m({ type: "date", label: "Dec 1", modelId: "2026-12-01" })),
         p(m({ type: "issue", label: "Bug #1", href: "https://github.com/o/r/issues/1" }), t(" "), m({ type: "url", label: "", href: "https://x.example" })),
       ],
     };
     expect(prosemirrorToText(doc)).toBe(
-      ["@Alice @Team ", "Design Doc (document d-1) Eng (collection c-1)", "2026-12-01 Dec 1", "[Bug #1](https://github.com/o/r/issues/1) https://x.example"].join("\n"),
+      ["@Alice @Team ", "Design Doc (document d-1) Eng (collection c-1) NoId", "2026-12-01 Dec 1", "[Bug #1](https://github.com/o/r/issues/1) https://x.example"].join("\n"),
     );
   });
 

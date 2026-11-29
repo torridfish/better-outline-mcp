@@ -100,7 +100,13 @@ function threadBlock(thread: Thread): string {
 }
 
 /** Reads comments page by page, up to `max`. @returns the comments and the total that Outline reports. */
-async function readComments(client: OutlineClient, body: Record<string, unknown>, max: number): Promise<{ comments: OutlineComment[]; total?: number }> {
+async function readComments(
+  client: OutlineClient,
+  body: Record<string, unknown>,
+  max: number,
+  /** Stops after the first page when the total is larger than `max`. */
+  stopWhenTooMany = false,
+): Promise<{ comments: OutlineComment[]; total?: number }> {
   const comments: OutlineComment[] = [];
   let total: number | undefined;
   while (comments.length < max) {
@@ -108,6 +114,9 @@ async function readComments(client: OutlineClient, body: Record<string, unknown>
     const page = await client.post<OutlineComment[]>("comments.list", { ...body, limit, offset: comments.length });
     total ??= page.pagination?.total;
     comments.push(...page.data);
+    if (stopWhenTooMany && total !== undefined && total > max) {
+      break;
+    }
     if (page.data.length < limit || (total !== undefined && comments.length >= total)) {
       break;
     }
@@ -120,7 +129,8 @@ async function list(input: Input, context: ToolContext): Promise<string> {
   const status = input.status ?? "unresolved";
   // comments.list needs the UUID: with a url id it returns an empty list and no error.
   const base = { documentId: document.id, includeAnchorText: true, sort: "createdAt", direction: "ASC" };
-  let { comments, total } = await readComments(context.client, base, MAX_COMMENTS);
+  // For one status, a document with too many comments is read again with a filter, so its first read can stop early.
+  let { comments, total } = await readComments(context.client, base, MAX_COMMENTS, status !== "all");
   let partial = false;
   if (total !== undefined && total > comments.length) {
     partial = true;

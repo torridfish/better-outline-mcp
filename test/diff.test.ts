@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { diffLines, unifiedDiff, type DiffLine } from "../src/outline/diff.js";
+import { blockDiff, diffLines, unifiedDiff, type DiffLine } from "../src/outline/diff.js";
 
 const sides = (lines: DiffLine[]) => ({
   old: lines.filter((line) => line.kind !== "added").map((line) => line.text),
@@ -51,6 +51,20 @@ describe("diffLines", () => {
     expect(diffLines(a, b, 600)).toBeDefined();
   });
 
+  it("gives up quickly and with little memory on long texts that differ at both ends", () => {
+    const a = Array.from({ length: 50_000 }, (_, i) => `a${i}`);
+    const b = Array.from({ length: 50_000 }, (_, i) => `b${i}`);
+    const started = Date.now();
+    expect(diffLines(a, b)).toBeUndefined();
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it("finds a diff with exactly as many edits as the limit, and not one more", () => {
+    expect(diffLines(["a", "b"], ["c", "d"], 4)).toBeDefined();
+    expect(diffLines(["a", "b"], ["c", "d"], 3)).toBeUndefined();
+    expect(diffLines(["a"], ["a", "b", "c"], 1)).toBeUndefined();
+  });
+
   it("is fast for a long text with a small change", () => {
     const a = Array.from({ length: 50_000 }, (_, i) => `line ${i}`);
     const b = [...a];
@@ -77,5 +91,21 @@ describe("unifiedDiff", () => {
   it("names the line before a hunk for an empty side", () => {
     expect(unifiedDiff(diffLines([], ["a", "b"])!)).toBe(["@@ -0,0 +1,2 @@", "+a", "+b"].join("\n"));
     expect(unifiedDiff(diffLines(["a", "b"], ["a"])!, 0)).toBe(["@@ -2,1 +1,0 @@", "-b"].join("\n"));
+    expect(unifiedDiff(diffLines(["a", "b"], [])!)).toBe(["@@ -1,2 +0,0 @@", "-a", "-b"].join("\n"));
+    expect(unifiedDiff(diffLines(["a", "c"], ["a", "b", "c"])!, 0)).toBe(["@@ -1,0 +2,1 @@", "+b"].join("\n"));
+  });
+});
+
+describe("blockDiff", () => {
+  it("keeps the common start and end and replaces the middle", () => {
+    const lines = blockDiff(["a", "b", "c", "z"], ["a", "x", "y", "z"]);
+    expect(lines.map((line) => `${line.kind[0]}${line.text}${line.oldLine ?? "-"}${line.newLine ?? "-"}`)).toEqual(["sa11", "rb2-", "rc3-", "ax-2", "ay-3", "sz44"]);
+    expect(unifiedDiff(lines, 0)).toBe(["@@ -2,2 +2,2 @@", "-b", "-c", "+x", "+y"].join("\n"));
+  });
+
+  it("is the shortest diff for a pure insertion", () => {
+    const old = ["a", "b"];
+    const added = ["a", ...Array.from({ length: 3000 }, (_, i) => `n${i}`), "b"];
+    expect(blockDiff(old, added).filter((line) => line.kind !== "same")).toHaveLength(3000);
   });
 });
