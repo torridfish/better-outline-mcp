@@ -187,7 +187,7 @@ export const registerListComments: ToolRegistrar = (server, context) => {
       title: "List comments",
       description:
         "Lists the comment threads of one document: who wrote what and when, whether the thread is resolved, and for an inline comment the document text that it is attached to. " +
-        "A thread shows its id, which write_comment needs to reply to it, resolve or unresolve it, or edit or delete its first comment. A reply shows its own id, for editing or deleting it.",
+        "A thread shows its id, which write_comment needs to reply to it, resolve or unresolve it, or edit its first comment. A reply shows its own id, for editing it.",
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       inputSchema,
     },

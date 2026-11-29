@@ -4,8 +4,13 @@ import { isUuid } from "../outline/ids.js";
 import { shortId } from "../outline/workspace.js";
 import { displayTitle, truncate } from "./format.js";
 import type { OutlineComment } from "./list-comments.js";
+import type { OutlineDocument } from "../outline/types.js";
 import { resolveMentions } from "./mentions.js";
 import { guarded, ok, ToolInputError } from "./result.js";
+
+/** Outline refuses comments longer than this. */
+const MAX_COMMENT_CHARS = 10_000;
+const oneLine = (text: string) => truncate(text.replace(/\s+/g, " ").trim(), 80);
 import type { ToolContext, ToolRegistrar } from "./types.js";
 
 const inputSchema = z.object({
@@ -15,8 +20,11 @@ const inputSchema = z.object({
   document: z.string().optional().describe('For "add": the document id or URL.'),
   thread: z.string().optional().describe('For "reply", "resolve" and "unresolve": the thread id from list_comments.'),
   comment: z.string().optional().describe('For "edit": the id of the comment (a thread id for its first comment, or a reply id).'),
-  text: z.string().optional().describe('For "add", "reply" and "edit": the comment as markdown. Write @[Display Name] to mention a user.'),
-  anchor_text: z.string().optional().describe('For "add": attach the comment to this exact text of the document (plain text, without markdown marks). Omit for a comment on the whole document.'),
+  text: z.string().optional().describe('For "add", "reply" and "edit": the comment as markdown, at most 10,000 characters. Write @[Display Name] to mention a user.'),
+  anchor_text: z
+    .string()
+    .optional()
+    .describe('For "add": attach the comment to this text of the document (its first occurrence, unless anchor_prefix or anchor_suffix choose another). Omit for a comment on the whole document. An attached comment makes a new document revision.'),
   anchor_prefix: z.string().optional().describe('For "add": text right before anchor_text, to choose one of several occurrences.'),
   anchor_suffix: z.string().optional().describe('For "add": text right after anchor_text, to choose one of several occurrences.'),
 });
@@ -49,6 +57,9 @@ function checkInput(input: Input): void {
   if ((given("anchor_prefix") || given("anchor_suffix")) && !given("anchor_text")) {
     throw new ToolInputError("anchor_prefix and anchor_suffix need anchor_text.");
   }
+  if (given("text") && input.text!.length > MAX_COMMENT_CHARS) {
+    throw new ToolInputError(`text has ${input.text!.length} characters; Outline allows ${MAX_COMMENT_CHARS} in one comment. Shorten it, or split it into a comment and replies.`);
+  }
   for (const name of ["thread", "comment"] as const) {
     if (given(name) && !isUuid(input[name]!.trim())) {
       throw new ToolInputError(`${name} "${input[name]}" is not a comment id. Use the ids that list_comments shows (the id after "Thread", or after "reply").`);
@@ -61,15 +72,29 @@ async function documentName(documentId: string, context: ToolContext): Promise<s
   return document ? `[${shortId(document)}] ${displayTitle(document.title)}` : "the document";
 }
 
+/** Converts Outline's length error into a message about the text parameter. */
+function lengthError(error: unknown): never {
+  if (error instanceof OutlineApiError && error.status === 400 && /less than \d+ characters/.test(error.message)) {
+    throw new ToolInputError(`text is too long for Outline (${error.message.replace(/\s*\(data\)$/, "")}). Shorten it, or split it into a comment and replies.`);
+  }
+  throw error;
+}
+
 async function write(input: Input, context: ToolContext): Promise<string> {
   checkInput(input);
   const { client } = context;
-  const text = input.text === undefined ? undefined : await resolveMentions(input.text, context);
+  // Mentions are resolved after the target is known to be valid, so that a wrong id costs no user lookups.
+  const mentions = async () => (input.text === undefined ? undefined : await resolveMentions(input.text, context));
   switch (input.action) {
     case "add": {
       const document = await context.workspace.resolveDocument(input.document!);
-      const body: Record<string, unknown> = { documentId: document.id, text };
-      if (input.anchor_text?.trim()) {
+      const name = `[${shortId(document)}] ${displayTitle(document.title)}`;
+      if (document.deletedAt || document.archivedAt) {
+        throw new ToolInputError(`${name} is ${document.deletedAt ? "in the trash" : "archived"}, and Outline does not allow comments on it. Restore it first with organize_document.`);
+      }
+      const anchored = Boolean(input.anchor_text?.trim());
+      const body: Record<string, unknown> = { documentId: document.id, text: await mentions() };
+      if (anchored) {
         Object.assign(body, {
           anchorText: input.anchor_text,
           ...(input.anchor_prefix ? { anchorPrefix: input.anchor_prefix } : {}),
@@ -81,40 +106,65 @@ async function write(input: Input, context: ToolContext): Promise<string> {
         created = (await client.post<OutlineComment>("comments.create", body)).data;
       } catch (error) {
         // Outline answers 400 "Could not anchor" or 404 when the anchor text is not in the document (which exists: it was read above).
-        if (input.anchor_text?.trim() && error instanceof OutlineApiError && (error.status === 404 || /Could not anchor/.test(error.message))) {
+        if (anchored && error instanceof OutlineApiError && (error.status === 404 || /Could not anchor/.test(error.message))) {
+          const around = [input.anchor_prefix ? "that prefix" : "", input.anchor_suffix ? "that suffix" : ""].filter(Boolean).join(" and ");
           throw new ToolInputError(
-            `The document has no text "${truncate(input.anchor_text!, 80)}"${input.anchor_prefix || input.anchor_suffix ? " with that prefix and suffix" : ""}. anchor_text is plain text as the reader sees it: without markdown marks, and within one paragraph.`,
+            `The document has no text "${oneLine(input.anchor_text!)}"${around ? ` with ${around}` : ""}. Check the exact words and line breaks with read_document; markdown marks in the anchor are allowed.`,
           );
         }
-        throw error;
+        lengthError(error);
       }
-      const anchor = input.anchor_text?.trim() ? ` on the text "${truncate(input.anchor_text, 80)}"` : "";
-      return `Added a comment to [${shortId(document)}] ${displayTitle(document.title)}${anchor}. Thread id: ${created.id}.`;
+      const anchor = anchored ? ` on the text "${oneLine(input.anchor_text!)}"` : "";
+      let revision = "";
+      if (anchored) {
+        // An attached comment adds a mark to the content, which makes a new revision: a later edit_document needs it.
+        const now = await client
+          .post<OutlineDocument>("documents.info", { id: document.id })
+          .then((response) => response.data.revision)
+          .catch(() => undefined);
+        revision = now === undefined ? " The document has a new revision: read it again before edit_document." : ` The document is now at rev ${now}.`;
+      }
+      return `Added a comment to ${name}${anchor}. Thread id: ${created.id}.${revision}`;
     }
     case "reply": {
-      const created = (await client.post<OutlineComment>("comments.create", { documentId: (await threadDocument(input.thread!, context)), parentCommentId: input.thread!.trim(), text })).data;
-      return `Replied in thread ${input.thread!.trim()} of ${await documentName(created.documentId, context)}. Reply id: ${created.id}.`;
+      const root = await threadRoot(input.thread!, context);
+      const created = await client
+        .post<OutlineComment>("comments.create", { documentId: root.documentId, parentCommentId: root.id, text: await mentions() })
+        .then((response) => response.data)
+        .catch(lengthError);
+      return `Replied in thread ${root.id} of ${await documentName(created.documentId, context)}. Reply id: ${created.id}.`;
     }
     case "edit": {
-      const updated = (await client.post<OutlineComment>("comments.update", { id: input.comment!.trim(), text })).data;
+      const text = await mentions();
+      const updated = await client
+        .post<OutlineComment>("comments.update", { id: input.comment!.trim(), text })
+        .then((response) => response.data)
+        .catch(lengthError);
       return `Edited comment ${updated.id} of ${await documentName(updated.documentId, context)}.`;
     }
     case "resolve":
     case "unresolve": {
-      await threadDocument(input.thread!, context);
-      const updated = (await client.post<OutlineComment>(`comments.${input.action}`, { id: input.thread!.trim() })).data;
+      const root = await threadRoot(input.thread!, context);
+      // Outline answers 403 for a thread that is already in the requested state.
+      if (input.action === "resolve" && root.resolvedAt) {
+        return `Thread ${root.id} is already resolved. Nothing changed.`;
+      }
+      if (input.action === "unresolve" && !root.resolvedAt) {
+        return `Thread ${root.id} is not resolved. Nothing changed.`;
+      }
+      const updated = (await client.post<OutlineComment>(`comments.${input.action}`, { id: root.id })).data;
       return `${input.action === "resolve" ? "Resolved" : "Unresolved"} thread ${updated.id} of ${await documentName(updated.documentId, context)}.`;
     }
   }
 }
 
-/** The document of a thread, from its first comment. A reply to a reply is refused: Outline has one level of replies. */
-async function threadDocument(threadId: string, context: ToolContext): Promise<string> {
+/** The first comment of a thread. A reply id is refused: Outline has one level of replies, and only threads are resolved. */
+async function threadRoot(threadId: string, context: ToolContext): Promise<OutlineComment> {
   const root = (await context.client.post<OutlineComment>("comments.info", { id: threadId.trim() })).data;
   if (root.parentCommentId) {
-    throw new ToolInputError(`${threadId} is a reply, not a thread. Reply to its thread instead: ${root.parentCommentId}.`);
+    throw new ToolInputError(`${threadId.trim()} is a reply, not a thread. Use its thread id instead: ${root.parentCommentId}.`);
   }
-  return root.documentId;
+  return root;
 }
 
 export const registerWriteComment: ToolRegistrar = (server, context) => {
@@ -124,7 +174,8 @@ export const registerWriteComment: ToolRegistrar = (server, context) => {
       title: "Write comment",
       description:
         "Adds a comment to a document (on the whole document, or on an exact text), replies in a thread, edits a comment, or resolves or unresolves a thread. Use list_comments for thread and reply ids.",
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      // "edit" overwrites a comment, and comments have no history.
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
       inputSchema,
     },
     guarded(async (input: Input) => ok(await write(input, context))),

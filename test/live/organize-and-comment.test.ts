@@ -49,6 +49,11 @@ describe.skipIf(!liveEnabled)("organize_document and write_comment against a rea
     try {
       const added = await liveTool("write_comment", { action: "add", document: doc.urlId, text: "Which milk?", anchor_text: "milk" });
       expect(added.isError, added.text).toBe(false);
+      // The new revision that the attached comment made is the one that edit_document accepts.
+      const revision = Number(/The document is now at rev (\d+)\./.exec(added.text)![1]);
+      expect((await api<{ revision: number }>("documents.info", { id: doc.id })).revision).toBe(revision);
+      const dry = await liveTool("edit_document", { document: doc.urlId, expected_revision: revision, dry_run: true, edits: [{ old_text: "today", new_text: "tomorrow" }] });
+      expect(dry.isError, dry.text).toBe(false);
       const thread = /Thread id: ([0-9a-f-]{36})/.exec(added.text)![1]!;
 
       const replied = await liveTool("write_comment", { action: "reply", thread, text: "Oat milk." });
@@ -63,6 +68,7 @@ describe.skipIf(!liveEnabled)("organize_document and write_comment against a rea
       expect(listed.text).toContain('on the text: "milk"');
       expect(listed.text).toContain("Oat milk, 2 liters.");
 
+      expect((await liveTool("write_comment", { action: "resolve", thread })).text).toBe(`Thread ${thread} is already resolved. Nothing changed.`);
       expect((await liveTool("write_comment", { action: "unresolve", thread })).isError).toBe(false);
       expect((await liveTool("list_comments", { document: doc.urlId })).text).toContain(`Thread ${thread} | unresolved`);
 
