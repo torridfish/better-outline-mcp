@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { parseReference } from "../outline/ids.js";
 import { prosemirrorToMarkdown } from "../outline/prosemirror-markdown.js";
 import type { ProsemirrorNode } from "../outline/prosemirror.js";
 import type { OutlineUserRef } from "../outline/types.js";
@@ -6,7 +7,6 @@ import { shortId } from "../outline/workspace.js";
 import { displayTitle, isoDate, plural } from "./format.js";
 import { guarded, ok, ToolInputError } from "./result.js";
 import type { ToolContext, ToolRegistrar } from "./types.js";
-import { parseReference } from "../outline/ids.js";
 
 export interface OutlineTemplate {
   id: string;
@@ -21,7 +21,7 @@ export interface OutlineTemplate {
 }
 
 const inputSchema = z.object({
-  template: z.string().optional().describe("Show the content of this template as markdown: its id in [brackets]. Omit to list templates."),
+  template: z.string().optional().describe("Show the content of this template as markdown: its id in [brackets] or its URL. Omit to list templates."),
   collection: z.string().optional().describe("List only the templates of this collection: its id or URL."),
   query: z.string().optional().describe("List only templates whose title contains these words."),
   limit: z.coerce.number().int().min(1).max(100).optional().describe("Maximum number of templates to list. Default 25."),
@@ -30,23 +30,41 @@ const inputSchema = z.object({
 
 type Input = z.infer<typeof inputSchema>;
 
-async function scope(template: OutlineTemplate, context: ToolContext): Promise<string> {
-  if (!template.collectionId) {
-    return "workspace";
+async function templateLine(template: OutlineTemplate, context: ToolContext): Promise<string> {
+  let scope = "workspace";
+  if (template.collectionId) {
+    const collection = await context.workspace.collection(template.collectionId).catch(() => undefined);
+    scope = collection ? `collection ${displayTitle(collection.name)}` : "collection";
   }
-  const collection = await context.workspace.collection(template.collectionId).catch(() => undefined);
-  return collection ? `collection ${displayTitle(collection.name)}` : "collection";
+  return `[${shortId(template)}] ${displayTitle(template.title)} | ${scope} | updated ${isoDate(template.updatedAt)}${template.publishedAt === null ? " | draft" : ""}`;
+}
+
+/**
+ * The markdown of a template, as Outline itself writes it. The REST API returns templates as ProseMirror JSON only,
+ * so the markdown comes from the `fetch` tool of the MCP server that is built into Outline. When that server is not
+ * available, the JSON is converted here, which can differ in details.
+ */
+async function templateMarkdown(template: OutlineTemplate, context: ToolContext): Promise<{ markdown: string; exact: boolean }> {
+  try {
+    const result = await context.client.callBuiltinTool("fetch", { resource: "template", id: template.id });
+    if (!result.isError && result.texts.length >= 2) {
+      return { markdown: result.texts[1]!, exact: true };
+    }
+  } catch {
+    // Use the conversion below.
+  }
+  return { markdown: prosemirrorToMarkdown(template.data), exact: false };
 }
 
 async function showTemplate(reference: string, context: ToolContext): Promise<string> {
-  const id = parseReference("document", reference);
+  const id = parseReference("template", reference);
   const template = (await context.client.post<OutlineTemplate>("templates.info", { id })).data;
-  const markdown = prosemirrorToMarkdown(template.data);
+  const [line, content] = await Promise.all([templateLine(template, context), templateMarkdown(template, context)]);
   return [
-    `[${shortId(template)}] ${displayTitle(template.title)} | ${await scope(template, context)} | updated ${isoDate(template.updatedAt)}${template.publishedAt === null ? " | draft" : ""}`,
-    "To use it: create_document with template set to this id. The content below is converted from the stored format and can differ in details.",
+    line,
+    `To use it: create_document with template set to this id.${content.exact ? "" : " The content below is converted from the stored format and can differ in details."}`,
     "---",
-    markdown || "(the template is empty)",
+    content.markdown || "(the template is empty)",
   ].join("\n");
 }
 
@@ -67,7 +85,7 @@ async function listTemplates(input: Input, context: ToolContext): Promise<string
     return offset > 0 ? `No templates at offset ${offset}.` : "No templates match.";
   }
   await context.workspace.prepareCollections(templates.map((template) => template.collectionId));
-  const lines = await Promise.all(templates.map(async (template) => `[${shortId(template)}] ${displayTitle(template.title)} | ${await scope(template, context)} | updated ${isoDate(template.updatedAt)}`));
+  const lines = await Promise.all(templates.map((template) => templateLine(template, context)));
   const more = total !== undefined && offset + templates.length < total ? ` Use offset=${offset + templates.length} for the next page.` : "";
   const head = total !== undefined ? `${plural(total, "template")}.${more}` : `${plural(templates.length, "template")}.`;
   return [head, ...lines, "", "Give template to see the content of one."].join("\n");

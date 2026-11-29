@@ -294,6 +294,54 @@ export class OutlineClient {
     return { bytes, mimeType };
   }
 
+  /**
+   * Calls one tool of the MCP server that is built into Outline (`/mcp`), with the same token.
+   * Used where that server has something that the REST API lacks, such as Outline's own markdown of a template.
+   *
+   * @returns the text blocks of the result, and whether the tool reported an error.
+   * @throws OutlineApiError when the endpoint is not available or does not answer with a tool result.
+   */
+  async callBuiltinTool(name: string, args: Record<string, unknown>): Promise<{ texts: string[]; isError: boolean }> {
+    const endpoint = `mcp:${name}`;
+    const response = await this.fetchImpl(`${this.config.internalUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${this.token}`,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-protocol-version": "2025-06-18",
+        ...OutlineClient.forwardingHeaders(this.config),
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+      redirect: "manual",
+      signal: this.requestSignal(),
+    });
+    const body = await response.text();
+    if (!response.ok) {
+      throw new OutlineApiError(endpoint, response.status, `http_${response.status}`, `The built-in MCP server answered HTTP ${response.status}`);
+    }
+    // The answer is JSON, or a server-sent event stream whose last data line is the JSON message.
+    const json = (response.headers.get("content-type") ?? "").includes("text/event-stream")
+      ? body
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trim())
+          .filter(Boolean)
+          .at(-1)
+      : body;
+    let message: { result?: { content?: Array<{ type?: string; text?: string }>; isError?: boolean }; error?: { message?: string } };
+    try {
+      message = JSON.parse(json ?? "");
+    } catch {
+      throw new OutlineApiError(endpoint, response.status, "invalid_response", "The built-in MCP server answered with something that is not JSON");
+    }
+    if (!message.result) {
+      throw new OutlineApiError(endpoint, response.status, "invalid_response", message.error?.message ?? "The built-in MCP server answered without a result");
+    }
+    const texts = (message.result.content ?? []).filter((block) => block.type === "text").map((block) => block.text ?? "");
+    return { texts, isError: message.result.isError === true };
+  }
+
   /** Reads all pages of a list endpoint, up to `max` items. */
   async list<T>(endpoint: string, body: Record<string, unknown> = {}, max = 1000): Promise<T[]> {
     const items: T[] = [];

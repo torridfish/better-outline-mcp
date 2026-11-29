@@ -17,6 +17,14 @@ describe.skipIf(!liveEnabled)("list_users and list_templates against a real Outl
     expect((await liveTool("search_documents", { created_by: id, limit: 1 })).isError).toBe(false);
   });
 
+  it("reaches the built-in MCP server, which gives the exact markdown of templates", async () => {
+    const { OutlineClient } = await import("../../src/outline/client.js");
+    const { liveConfig, liveToken } = await import("./env.js");
+    const result = await new OutlineClient(liveConfig(), liveToken!).callBuiltinTool("list_templates", { limit: 1 });
+    expect(result.isError).toBe(false);
+    expect(result.texts.length).toBeGreaterThan(0);
+  });
+
   it("lists templates, and shows each of the first ones", async () => {
     const list = await liveTool("list_templates", { limit: 5 });
     expect(list.isError, list.text).toBe(false);

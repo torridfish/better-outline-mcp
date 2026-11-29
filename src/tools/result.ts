@@ -17,6 +17,8 @@ const READ_ENDPOINT = /\.(info|list|search|search_titles|documents|deleted|draft
 function notFoundHint(endpoint: string): string {
   const [resource] = endpoint.split(".");
   switch (resource) {
+    case "collections":
+      return "Use browse_collections to get a current id.";
     case "templates":
       return "Use list_templates to get a current id.";
     case "comments":

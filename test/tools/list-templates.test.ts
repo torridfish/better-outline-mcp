@@ -5,8 +5,8 @@ import { callTool, jsonResponse, toolDefinition, type Route } from "../helpers.j
 
 const content = { type: "doc", content: [{ type: "heading", attrs: { level: 2 }, content: [{ type: "text", text: "Agenda" }] }, { type: "paragraph", content: [{ type: "text", text: "Notes here" }] }] };
 const templates: OutlineTemplate[] = [
-  { id: "t-1", url: "/doc/meeting-Tmpl000001", urlId: "Tmpl000001", title: "Meeting", data: content, collectionId: ids.music, updatedAt: "2026-11-20T00:00:00Z", publishedAt: "2026-11-20T00:00:00Z" },
-  { id: "t-2", url: "/doc/weekly-Tmpl000002", urlId: "Tmpl000002", title: "Weekly", data: null, collectionId: null, updatedAt: "2026-11-21T00:00:00Z", publishedAt: null },
+  { id: "t-1", url: "/settings/templates/meeting-Tmpl000001", urlId: "Tmpl000001", title: "Meeting", data: content, collectionId: ids.music, updatedAt: "2026-11-20T00:00:00Z", publishedAt: "2026-11-20T00:00:00Z" },
+  { id: "t-2", url: "/settings/templates/weekly-Tmpl000002", urlId: "Tmpl000002", title: "Weekly", data: null, collectionId: null, updatedAt: "2026-11-21T00:00:00Z", publishedAt: null },
 ];
 
 function run(args: Record<string, unknown>, routes: Record<string, Route> = {}) {
@@ -37,7 +37,7 @@ describe("list_templates list", () => {
     const result = await run({});
     expect(result.isError).toBe(false);
     expect(result.text).toBe(
-      ["2 templates.", "[Tmpl000001] Meeting | collection music | updated 2026-11-20", "[Tmpl000002] Weekly | workspace | updated 2026-11-21", "", "Give template to see the content of one."].join("\n"),
+      ["2 templates.", "[Tmpl000001] Meeting | collection music | updated 2026-11-20", "[Tmpl000002] Weekly | workspace | updated 2026-11-21 | draft", "", "Give template to see the content of one."].join("\n"),
     );
     expect(result.calls.find((call) => call.url.endsWith("templates.list"))!.body).toEqual({ limit: 25, offset: 0, sort: "title", direction: "ASC" });
   });
@@ -54,9 +54,27 @@ describe("list_templates list", () => {
   });
 });
 
+/** The built-in MCP server of Outline, answering the fetch tool for templates. */
+const builtin = (markdown: string): Route => (body: { params: { name: string; arguments: { id: string } } }) =>
+  new Response(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify({ id: body.params.arguments.id }) }, { type: "text", text: markdown }] } })}\n\n`, {
+    headers: { "content-type": "text/event-stream" },
+  });
+
 describe("list_templates content", () => {
-  it("shows the content of a template as markdown", async () => {
-    const result = await run({ template: "[Tmpl000001]" });
+  it("shows Outline's own markdown of a template, from the built-in MCP server", async () => {
+    const result = await run({ template: "https://outline.example.com/settings/templates/meeting-Tmpl000001" }, { "/mcp": builtin("## Agenda\n\n!!Owner!!") });
+    expect(result.text).toBe(["[Tmpl000001] Meeting | collection music | updated 2026-11-20", "To use it: create_document with template set to this id.", "---", "## Agenda", "", "!!Owner!!"].join("\n"));
+    const call = result.calls.find((c) => c.url === "http://outline:3000/mcp")!;
+    expect(call.body).toEqual({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "fetch", arguments: { resource: "template", id: "t-1" } } });
+    expect(call.headers.authorization).toBe("Bearer tok");
+  });
+
+  it.each([
+    ["an HTTP error", () => jsonResponse(404, { error: "not_found" })],
+    ["a tool error", () => jsonResponse(200, { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "no" }], isError: true } })],
+    ["a protocol error", () => jsonResponse(200, { jsonrpc: "2.0", id: 1, error: { code: -32601, message: "Method not found" } })],
+  ])("converts the stored content itself after %s of the built-in server, and says so", async (_label, route) => {
+    const result = await run({ template: "[Tmpl000001]" }, { "/mcp": route as Route });
     expect(result.text).toBe(
       [
         "[Tmpl000001] Meeting | collection music | updated 2026-11-20",
@@ -70,7 +88,7 @@ describe("list_templates content", () => {
   });
 
   it("marks a draft and an empty template", async () => {
-    const result = await run({ template: "Tmpl000002" });
+    const result = await run({ template: "Tmpl000002" }, { "/mcp": builtin("") });
     expect(result.text.split("\n")[0]).toBe("[Tmpl000002] Weekly | workspace | updated 2026-11-21 | draft");
     expect(result.text.endsWith("---\n(the template is empty)")).toBe(true);
   });
@@ -80,6 +98,12 @@ describe("list_templates content", () => {
     expect(result.isError).toBe(true);
     expect(result.text).toBe("template shows one template and does not accept: query, limit. Remove them, or remove template to list templates.");
     expect(result.calls).toHaveLength(0);
+  });
+
+  it("rejects a document URL as a template", async () => {
+    const result = await run({ template: "https://outline.example.com/doc/x-Tmpl000001" });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/is not a template URL/);
   });
 
   it("explains an unknown template and points to list_templates", async () => {

@@ -26,6 +26,12 @@ describe("parseReference", () => {
     expect(parseReference("document", input)).toBe(expected);
   });
 
+  it("accepts template URLs for templates", () => {
+    expect(parseReference("template", "https://outline.example.com/settings/templates/meeting-Tmpl000001")).toBe("Tmpl000001");
+    expect(urlIdFromUrl("/settings/templates/meeting-Tmpl000001")).toBe("Tmpl000001");
+    expect(() => parseReference("template", "/doc/x-Tmpl000001")).toThrow(/is not a template URL/);
+  });
+
   it("accepts collection URLs for collections only", () => {
     expect(parseReference("collection", "https://outline.example.com/collection/music-D2vpoD4pxc")).toBe("D2vpoD4pxc");
     expect(() => parseReference("document", "https://outline.example.com/collection/music-D2vpoD4pxc")).toThrow(/is not a document URL/);

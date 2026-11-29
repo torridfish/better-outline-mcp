@@ -39,6 +39,17 @@ describe("describeError", () => {
     }
   });
 
+  it.each([
+    ["templates.info", "list_templates"],
+    ["comments.update", "list_comments"],
+    ["revisions.info", "read_history"],
+    ["users.info", "list_users"],
+    ["collections.info", "Use browse_collections"],
+    ["documents.info", "search_documents or browse_collections"],
+  ])("names the tool that gives current ids for a 404 on %s", (endpoint, hint) => {
+    expect(describeError(new OutlineApiError(endpoint, 404, "not_found", "x"))).toContain(hint);
+  });
+
   it("labels unknown errors as internal", () => {
     expect(describeError(new Error("boom"))).toBe("Internal error: boom");
     expect(describeError("boom")).toBe("Internal error: boom");

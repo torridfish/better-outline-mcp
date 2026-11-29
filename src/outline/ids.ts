@@ -18,9 +18,9 @@ export function isUuid(value: string): boolean {
   return UUID.test(value);
 }
 
-export type ReferenceKind = "document" | "collection";
+export type ReferenceKind = "document" | "collection" | "template";
 
-const URL_PREFIX: Record<ReferenceKind, string> = { document: "/doc/", collection: "/collection/" };
+const URL_PREFIX: Record<ReferenceKind, string> = { document: "/doc/", collection: "/collection/", template: "/settings/templates/" };
 
 function safeDecode(value: string): string | undefined {
   try {
