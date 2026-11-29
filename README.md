@@ -47,36 +47,153 @@ For the differences from the MCP server that is built into Outline (the tool map
 | `PORT` | no | `8787` | Listen port |
 | `MAX_BODY_BYTES` | no | `16777216` | Largest request body that the server reads |
 
-## Deployment with Docker Compose
+## Use it with your own Outline
 
-The server runs as its own Compose project and joins the Docker network of the Outline project.
+### Requirements
 
-1. Copy `deploy/.env.example` to `deploy/.env` and set `OUTLINE_PUBLIC_URL`, `OUTLINE_INTERNAL_URL` and `OUTLINE_NETWORK`.
-2. Start the server:
+- A self-hosted Outline instance. The tools were tested with Outline 1.13.0. An older version can lack API features that the tools use, for example the patch mode of `documents.update`.
+- A reverse proxy in front of Outline that can send some paths to another service (for example cloudflared, nginx or Caddy).
+- Docker, or Node.js 22 or later.
+
+### How it fits in
+
+```text
+MCP client ──> reverse proxy ──┬─ /mcp, /mcp0, /.well-known/oauth-protected-resource/mcp(0) ──> better-outline-mcp ──> Outline API
+                               └─ everything else ─────────────────────────────────────────────> Outline
+```
+
+- You do not change Outline. Outline stays the OAuth authorization server, so users sign in as they do for the built-in MCP server, and each user keeps their own permissions.
+- `/mcp` is served by this server. The built-in Outline MCP server stays available at `/mcp0` through this server.
+- MCP clients that already use the built-in server at `/mcp` keep their sign-in, and get the new tools after the switch.
+
+### Step 1: Check the Outline settings
+
+- Outline has a workspace setting that allows external MCP clients. It is on by default. It must be on, because Outline only lets MCP clients register and sign in when it is on.
+- Do not set `OAUTH_DISABLE_DCR=true` in the Outline environment, unless all your MCP clients use a client that is registered in another way.
+- `OUTLINE_PUBLIC_URL` of this server must be the same origin as the `URL` setting of Outline.
+
+### Step 2: Start the server
+
+**With Docker Compose, next to an Outline that runs with Docker Compose** (recommended):
+
+1. Find the Docker network of the Outline project with `docker network ls` (for example `outline_default`).
+2. Copy `deploy/.env.example` to `deploy/.env` and set:
+   - `OUTLINE_PUBLIC_URL`: the public origin of Outline, for example `https://outline.example.com`.
+   - `OUTLINE_INTERNAL_URL`: how this server reaches Outline in that network, usually `http://outline:3000` (the service name of Outline and its port).
+   - `OUTLINE_NETWORK`: the network name from step 1.
+3. Start it:
 
    ```bash
    docker compose -f deploy/compose.yml --env-file deploy/.env up -d --build
    ```
 
-3. In the reverse proxy, send these paths to `http://better-outline-mcp:8787`, before the rule for Outline:
-   - `/mcp`
-   - `/mcp0`
-   - `/.well-known/oauth-protected-resource/mcp` and `/.well-known/oauth-protected-resource/mcp0`
+   The service is then reachable in that network as `http://better-outline-mcp:8787`.
 
-   Example for cloudflared:
+**With Node.js** (for example when Outline does not run in Docker):
 
-   ```yaml
-   ingress:
-     - hostname: outline.example.com
-       path: ^/(mcp0?|\.well-known/oauth-protected-resource/mcp0?)$
-       service: http://better-outline-mcp:8787
-     - hostname: outline.example.com
-       service: http://outline:3000
-   ```
+```bash
+npm ci
+npm run build
+OUTLINE_PUBLIC_URL=https://outline.example.com OUTLINE_INTERNAL_URL=http://127.0.0.1:3000 PORT=8787 node dist/main.js
+```
 
-4. Check the server: a request to `/mcp` without a token must return HTTP 401 with a `WWW-Authenticate` header.
+Run it with a process manager (for example systemd), and use `http://127.0.0.1:8787` as the target in step 3.
 
-To roll back, remove the proxy rule and stop the server with `docker compose -f deploy/compose.yml down`.
+### Step 3: Route the paths in the reverse proxy
+
+Send exactly these paths to this server, and keep the rule for Outline last:
+
+- `/mcp`
+- `/mcp0`
+- `/.well-known/oauth-protected-resource/mcp`
+- `/.well-known/oauth-protected-resource/mcp0`
+
+Do not send other paths, for example `/.well-known/oauth-authorization-server` or `/oauth/*`: Outline must answer them.
+
+cloudflared (`config.yml`):
+
+```yaml
+ingress:
+  - hostname: outline.example.com
+    path: ^/(mcp0?|\.well-known/oauth-protected-resource/mcp0?)$
+    service: http://better-outline-mcp:8787
+  - hostname: outline.example.com
+    service: http://outline:3000
+  - service: http_status:404
+```
+
+nginx:
+
+```nginx
+location ~ ^/(mcp0?|\.well-known/oauth-protected-resource/mcp0?)$ {
+    proxy_pass http://better-outline-mcp:8787;
+    proxy_http_version 1.1;
+    proxy_buffering off;
+}
+
+location / {
+    proxy_pass http://outline:3000;
+    # ... your existing Outline settings
+}
+```
+
+Caddy:
+
+```caddyfile
+outline.example.com {
+    @mcp path /mcp /mcp0 /.well-known/oauth-protected-resource/mcp /.well-known/oauth-protected-resource/mcp0
+    handle @mcp {
+        reverse_proxy better-outline-mcp:8787
+    }
+    handle {
+        reverse_proxy outline:3000
+    }
+}
+```
+
+Restart or reload the reverse proxy after the change.
+
+### Step 4: Check it
+
+```bash
+# Must return 401 with a WWW-Authenticate header that names .../oauth-protected-resource/mcp
+curl -si -X POST https://outline.example.com/mcp -H 'content-type: application/json' -d '{}' | grep -i -E '^HTTP|www-authenticate'
+
+# Must return the metadata with "resource": "https://outline.example.com/mcp"
+curl -s https://outline.example.com/.well-known/oauth-protected-resource/mcp
+
+# Outline itself must still work
+curl -s -o /dev/null -w '%{http_code}\n' https://outline.example.com/
+```
+
+### Step 5: Connect an MCP client
+
+Use any MCP client that supports the Streamable HTTP transport and OAuth sign-in. For example, Claude Code:
+
+```bash
+claude mcp add --transport http outline https://outline.example.com/mcp
+# Optional: the built-in Outline MCP server
+claude mcp add --transport http outline-builtin https://outline.example.com/mcp0
+```
+
+Then sign in when the client asks (in Claude Code, with `/mcp`).
+
+A client without OAuth can send an Outline API key instead: `Authorization: Bearer <API key>`. The API key needs the scopes for the tools that you use (read, and write for changes).
+
+### Update, roll back
+
+- Update: `git pull`, then run the `docker compose ... up -d --build` command of step 2 again. `/mcp` is unavailable for a few seconds.
+- Roll back: remove the rule of step 3 and reload the reverse proxy, then stop the server with `docker compose -f deploy/compose.yml --env-file deploy/.env down`. Clients then use the built-in Outline MCP server at `/mcp` again.
+
+### Troubleshooting
+
+| What you see | Cause and fix |
+|---|---|
+| Outline answers `/mcp` itself (for example 20 tools instead of 15) | The rule of step 3 does not match, or comes after the rule for Outline. |
+| The client cannot sign in | The MCP setting of the workspace is off, `OAUTH_DISABLE_DCR` is set, or the reverse proxy sends `/.well-known/oauth-authorization-server` or `/oauth/*` to this server. |
+| HTTP 502 "Outline could not check the access token" | `OUTLINE_INTERNAL_URL` does not reach Outline. Check it from the container or the host of this server. |
+| HTTP 403 "Invalid Origin" | The client sends an `Origin` header of another site. A browser-based client must run on the Outline origin. |
+| `/mcp0` answers 404 | `LEGACY_MCP_PATH` is empty, or the rule of step 3 does not include `/mcp0`. |
 
 ## Development
 
