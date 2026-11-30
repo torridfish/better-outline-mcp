@@ -59,8 +59,9 @@ export function uploadedMessage(attachment: UploadedAttachment, documentLabel: s
   ].join("\n");
 }
 
-function megabytes(bytes: number): string {
-  return `${Math.floor(bytes / 1024 / 1024)} MB`;
+/** A size limit for a message, in MB, or in KB when it is below 1 MB. */
+export function sizeLimit(bytes: number): string {
+  return bytes >= 1024 * 1024 ? `${Math.floor(bytes / 1024 / 1024)} MB` : `${Math.floor(bytes / 1024)} KB`;
 }
 
 /** The MIME type of a file: the given one, or the one for the extension of the name. */
@@ -73,11 +74,22 @@ async function upload(input: Input, context: ToolContext): Promise<string> {
   const url = input.url?.trim();
   const data = input.data?.trim();
   const fileName = input.name?.trim();
-  if (url && data) {
+  if (input.url !== undefined && input.data !== undefined) {
     throw new ToolInputError("Give url or data, not the two.");
+  }
+  // An empty value is an error, and does not select another mode.
+  if (input.url !== undefined && !url) {
+    throw new ToolInputError("url is empty.");
+  }
+  if (input.data !== undefined && !data) {
+    throw new ToolInputError("data is empty.");
   }
   if (!url && !data && !fileName) {
     throw new ToolInputError("Give name (for a file on your disk), url, or data with name.");
+  }
+  // The type is sent as an HTTP header, and the result shows it.
+  if (input.content_type !== undefined && !url && !/^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+(;[ -~]*)?$/.test(input.content_type.trim())) {
+    throw new ToolInputError('content_type must be a MIME type, for example "video/mp4".');
   }
   if (url && (input.name !== undefined || input.content_type !== undefined)) {
     throw new ToolInputError("name and content_type do not apply to url. Outline takes them from the URL.");
@@ -115,7 +127,7 @@ async function upload(input: Input, context: ToolContext): Promise<string> {
     return [
       `Nothing is uploaded yet. To upload "${fileName}" (${contentType}) to ${name}, run this command in a shell, with the path of the file on your disk:`,
       `curl -sS -T <path-of-the-file> -H "${UPLOAD_TICKET_HEADER}: ${ticket}" "${context.uploads.url}"`,
-      `The command prints the markdown to add with edit_document. The ticket works one time, for ${plural(minutes, "minute")}, for a file of at most ${megabytes(context.uploads.maxBytes)}.`,
+      `The command prints the markdown to add with edit_document. The ticket works one time, for ${plural(minutes, "minute")}, for a file of at most ${sizeLimit(context.uploads.maxBytes)}. For more than one file, run the commands one after the other, not at the same time.`,
     ].join("\n");
   } else {
     if (!fileName) {

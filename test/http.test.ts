@@ -81,6 +81,36 @@ describe("node:http adapter", () => {
     expect(answer).toMatch(/^HTTP\/1\.1 401 /);
   });
 
+  it("does not send 100 Continue when the app answers without reading the body", async () => {
+    const port = await start(async () => new Response("no", { status: 401 }));
+    const answer = await raw(port, "PUT /mcp HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 50000000\r\n\r\n");
+    expect(answer).toMatch(/^HTTP\/1\.1 401 /);
+    expect(answer).not.toContain("100 Continue");
+    expect(answer.toLowerCase()).toContain("connection: close");
+  });
+
+  it("sends 100 Continue when the app starts to read the body, and then gives the body to the app", async () => {
+    const port = await start(async (request) => new Response(`got ${await request.text()}`, { status: 200, headers: { connection: "close" } }));
+    const answer = await new Promise<string>((resolve, reject) => {
+      const socket = connect(port, "127.0.0.1");
+      let received = "";
+      let sent = false;
+      socket.on("data", (chunk) => {
+        received += chunk.toString();
+        // As curl does: the body follows only after the server said that it may come.
+        if (!sent && received.includes("100 Continue")) {
+          sent = true;
+          socket.write("hello");
+        }
+      });
+      socket.on("close", () => resolve(received));
+      socket.on("error", reject);
+      socket.write("PUT /mcp HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n");
+    });
+    expect(answer).toMatch(/^HTTP\/1\.1 100 Continue\r\n\r\nHTTP\/1\.1 200 /);
+    expect(answer).toContain("got hello");
+  });
+
   it("answers 500 when the app throws", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const port = await start(async () => {

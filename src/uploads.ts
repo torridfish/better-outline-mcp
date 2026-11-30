@@ -15,6 +15,8 @@ export interface UploadGrant {
 interface Entry {
   grant: UploadGrant;
   expiresAt: number;
+  /** Removes the entry when the time of the ticket is over, so that the access token does not stay in memory. */
+  timer: ReturnType<typeof setTimeout>;
 }
 
 export interface UploadTicketsOptions {
@@ -22,6 +24,8 @@ export interface UploadTicketsOptions {
   ttlMs?: number;
   /** How many valid tickets one user can have at the same time. */
   maxPerUser?: number;
+  /** How many valid tickets all users can have at the same time. */
+  maxEntries?: number;
   now?: () => number;
 }
 
@@ -41,11 +45,13 @@ export class UploadTickets {
   private readonly entries = new Map<string, Entry>();
   readonly ttlMs: number;
   private readonly maxPerUser: number;
+  private readonly maxEntries: number;
   private readonly now: () => number;
 
   constructor(options: UploadTicketsOptions = {}) {
     this.ttlMs = options.ttlMs ?? 10 * 60_000;
     this.maxPerUser = options.maxPerUser ?? 20;
+    this.maxEntries = options.maxEntries ?? 500;
     this.now = options.now ?? Date.now;
   }
 
@@ -53,16 +59,30 @@ export class UploadTickets {
     return createHash("sha256").update(ticket).digest("hex");
   }
 
+  private remove(key: string): void {
+    const entry = this.entries.get(key);
+    if (entry) {
+      clearTimeout(entry.timer);
+      this.entries.delete(key);
+    }
+  }
+
   private removeExpired(): void {
     const now = this.now();
     for (const [key, entry] of this.entries) {
       if (entry.expiresAt <= now) {
-        this.entries.delete(key);
+        this.remove(key);
       }
     }
   }
 
-  /** @returns a new ticket, or undefined when the user already has the maximum number of valid tickets. */
+  /** The number of tickets in the store. Expired tickets are removed first. */
+  get size(): number {
+    this.removeExpired();
+    return this.entries.size;
+  }
+
+  /** @returns a new ticket, or undefined when the user, or all users together, already have the maximum number of valid tickets. */
   issue(grant: UploadGrant): string | undefined {
     this.removeExpired();
     let ofUser = 0;
@@ -71,25 +91,40 @@ export class UploadTickets {
         ofUser++;
       }
     }
-    if (ofUser >= this.maxPerUser) {
+    if (ofUser >= this.maxPerUser || this.entries.size >= this.maxEntries) {
       return undefined;
     }
     const ticket = randomBytes(32).toString("base64url");
-    this.entries.set(UploadTickets.key(ticket), { grant, expiresAt: this.now() + this.ttlMs });
+    const key = UploadTickets.key(ticket);
+    // The timer does not keep the process running.
+    const timer = setTimeout(() => this.remove(key), this.ttlMs);
+    timer.unref();
+    this.entries.set(key, { grant, expiresAt: this.now() + this.ttlMs, timer });
     return ticket;
   }
 
-  /** @returns true when the ticket is valid. The ticket stays valid. */
-  has(ticket: string): boolean {
-    const entry = this.entries.get(UploadTickets.key(ticket));
-    return entry !== undefined && entry.expiresAt > this.now();
+  /** @returns the grant of a valid ticket, or undefined. The ticket stays valid. An expired ticket is removed. */
+  peek(ticket: string): UploadGrant | undefined {
+    const key = UploadTickets.key(ticket);
+    const entry = this.entries.get(key);
+    if (entry && entry.expiresAt <= this.now()) {
+      this.remove(key);
+      return undefined;
+    }
+    return entry?.grant;
   }
 
   /** Uses a ticket: it is not valid after this call. @returns its grant, or undefined when the ticket is not valid. */
   take(ticket: string): UploadGrant | undefined {
-    const key = UploadTickets.key(ticket);
-    const entry = this.entries.get(key);
-    this.entries.delete(key);
-    return entry && entry.expiresAt > this.now() ? entry.grant : undefined;
+    const grant = this.peek(ticket);
+    this.remove(UploadTickets.key(ticket));
+    return grant;
+  }
+
+  /** Removes all tickets and their timers. */
+  clear(): void {
+    for (const key of [...this.entries.keys()]) {
+      this.remove(key);
+    }
   }
 }

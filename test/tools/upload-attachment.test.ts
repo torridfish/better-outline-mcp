@@ -1,7 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { document, ids, workspaceRoutes } from "../fixtures.js";
 import { createApp } from "../../src/app.js";
 import { authInfo, callTool, fakeOutline, jsonResponse, testConfig, toolDefinition, type Route } from "../helpers.js";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
 
@@ -106,6 +110,10 @@ describe("upload_attachment", () => {
     [{}, "Give name (for a file on your disk), url, or data with name."],
     [{ content_type: "image/png" }, "Give name (for a file on your disk), url, or data with name."],
     [{ url: "https://x.example/a", data: "AAAA" }, "Give url or data, not the two."],
+    [{ name: "a.png", data: " " }, "data is empty."],
+    [{ name: "a.png", url: "" }, "url is empty."],
+    [{ name: "a.png", content_type: "video/mp4\nx" }, 'content_type must be a MIME type, for example "video/mp4".'],
+    [{ name: "a.png", data: "AAAA", content_type: "mp4" }, 'content_type must be a MIME type, for example "video/mp4".'],
     [{ name: "../a.png" }, 'name "../a.png" must be a file name without a path and without control characters.'],
     [{ name: "a\nb.png" }, 'name "a b.png" must be a file name without a path and without control characters.'],
     [{ url: "ftp://x.example/a" }, 'url "ftp://x.example/a" is not an http or https URL.'],
@@ -144,15 +152,17 @@ describe("upload_attachment with an upload ticket", () => {
   function setup(extra: Record<string, Route> = {}, config = testConfig) {
     const { routes, uploads } = storage();
     const clock = { now: 1_000_000 };
-    const outline = fakeOutline({ "/api/auth.info": () => authInfo, ...workspaceRoutes, "/api/documents.info": () => document(), ...routes, ...extra });
-    const app = createApp(config, { fetch: outline.fetch, now: () => clock.now });
+    // Each access token is a user of its own, named after the token.
+    const auth: Route = (_body, call) => ({ ...authInfo, user: { ...authInfo.user, id: call.headers.authorization } });
+    const outline = fakeOutline({ "/api/auth.info": auth, ...workspaceRoutes, "/api/documents.info": () => document(), ...routes, ...extra });
+    const app = createApp(config, { fetch: outline.fetch, now: () => clock.now, uploadIdleTimeoutMs: 50 });
     const ask = (args: Record<string, unknown> = { name: "demo.mp4" }, token = "tok") => callTool({}, "upload_attachment", { document: "cOEBRahSNV", ...args }, { app, token });
     const ticketOf = (text: string) => /x-upload-ticket: ([A-Za-z0-9_-]+)"/.exec(text)![1]!;
     const put = (ticket: string | undefined, body: BodyInit | null = png, headers: Record<string, string> = {}) =>
       app.fetch(
         new Request("https://outline.example.com/mcp", {
           method: "PUT",
-          headers: { ...(ticket === undefined ? {} : { "x-upload-ticket": ticket }), ...(body === null ? {} : { "content-length": String((body as Buffer).length) }), ...headers },
+          headers: { ...(ticket === undefined ? {} : { "x-upload-ticket": ticket }), ...(Buffer.isBuffer(body) ? { "content-length": String(body.length) } : {}), ...headers },
           body,
           ...(body === null ? {} : { duplex: "half" }),
         } as RequestInit),
@@ -170,7 +180,7 @@ describe("upload_attachment with an upload ticket", () => {
       [
         'Nothing is uploaded yet. To upload "demo.mp4" (video/mp4) to [cOEBRahSNV] 2026-11-28, run this command in a shell, with the path of the file on your disk:',
         `curl -sS -T <path-of-the-file> -H "x-upload-ticket: ${ticket}" "https://outline.example.com/mcp"`,
-        "The command prints the markdown to add with edit_document. The ticket works one time, for 10 minutes, for a file of at most 1 MB.",
+        "The command prints the markdown to add with edit_document. The ticket works one time, for 10 minutes, for a file of at most 1 MB. For more than one file, run the commands one after the other, not at the same time.",
       ].join("\n"),
     );
     expect(uploads).toHaveLength(0);
@@ -228,13 +238,18 @@ describe("upload_attachment with an upload ticket", () => {
   });
 
   it("refuses a file over the limit before it reads the file, and keeps the ticket", async () => {
-    const { ask, ticketOf, put, uploads } = setup({}, { ...testConfig, maxUploadBytes: 4 });
+    const { ask, ticketOf, put, uploads } = setup({}, { ...testConfig, maxUploadBytes: 4 * 1024 });
     const ticket = ticketOf((await ask()).text);
-    const refused = await put(ticket);
+    const refused = await put(ticket, Buffer.alloc(4 * 1024 + 4));
     expect(refused.status).toBe(413);
-    expect(await refused.text()).toContain("the limit is 0 MB");
+    expect(await refused.text()).toBe("Upload refused: the file has 4100 bytes; the limit is 4 KB. The server admin can raise MAX_UPLOAD_BYTES. The ticket is still valid.\n");
     expect(uploads).toHaveLength(0);
     expect((await put(ticket, png.subarray(0, 4))).status).toBe(200);
+  });
+
+  it("names a limit below 1 MB in KB", async () => {
+    const { ask } = setup({}, { ...testConfig, maxUploadBytes: 512 * 1024 });
+    expect((await ask()).text).toContain("for a file of at most 512 KB.");
   });
 
   it("refuses an empty file and a request without a length, and keeps the ticket", async () => {
@@ -250,7 +265,17 @@ describe("upload_attachment with an upload ticket", () => {
     const ticket = ticketOf((await ask()).text);
     const response = await put(ticket, png, { "content-length": "100" });
     expect(response.status).toBe(400);
-    expect(await response.text()).toBe("Upload failed: the file did not arrive completely. Call upload_attachment again to get a new command.\n");
+    expect(await response.text()).toBe("Upload failed: the size of the data that arrived is not the Content-Length of the request. Call upload_attachment again to get a new command.\n");
+    expect(uploads).toHaveLength(0);
+    // The ticket is used, also when the upload failed.
+    expect((await put(ticket)).status).toBe(401);
+  });
+
+  it("refuses a file that is longer than its declared length", async () => {
+    const { ask, ticketOf, put, uploads } = setup();
+    const response = await put(ticketOf((await ask()).text), png, { "content-length": "4" });
+    expect(response.status).toBe(400);
+    expect(await response.text()).toContain("is not the Content-Length of the request");
     expect(uploads).toHaveLength(0);
   });
 
@@ -289,6 +314,144 @@ describe("upload_attachment with an upload ticket", () => {
     expect(refused.text).toBe("You have too many upload tickets that are not used. Use them, or wait until they expire.");
     clock.now += 10 * minute;
     expect((await ask()).isError).toBe(false);
+  });
+
+  it("keeps the ticket used after an error of Outline, and answers 502 when Outline fails", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { ask, ticketOf, put } = setup({
+      "/api/attachments.create": () => jsonResponse(500, { error: "internal_error", message: "boom" }),
+    });
+    const ticket = ticketOf((await ask()).text);
+    const response = await put(ticket);
+    expect(response.status).toBe(502);
+    expect(await response.text()).toContain("Upload failed: Outline API error on attachments.create (HTTP 500, internal_error): boom");
+    expect((await put(ticket)).status).toBe(401);
+  });
+
+  it("checks the access token again after Outline rejected it for an upload", async () => {
+    const { ask, ticketOf, put, outline } = setup({ "/api/attachments.create": () => jsonResponse(401, { error: "authentication_required", message: "expired" }) });
+    const ticket = ticketOf((await ask()).text);
+    const checks = () => outline.calls.filter((call) => call.url.endsWith("/api/auth.info")).length;
+    expect(checks()).toBe(1);
+    expect((await put(ticket)).status).toBe(401);
+    await ask();
+    expect(checks()).toBe(2);
+  });
+
+  /** A storage that does not answer until `release` is called. */
+  function slowStorage() {
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started = 0;
+    const route: Route = async () => {
+      started++;
+      await released;
+      return new Response(null, { status: 204 });
+    };
+    return { route, release, started: () => started };
+  }
+
+  it("accepts one of two requests that use the same ticket at the same time", async () => {
+    const slow = slowStorage();
+    const { ask, ticketOf, put } = setup({ "/api/files.create": slow.route });
+    const ticket = ticketOf((await ask()).text);
+    const first = put(ticket);
+    await vi.waitFor(() => expect(slow.started()).toBe(1));
+    const second = await put(ticket);
+    expect(second.status).toBe(401);
+    slow.release();
+    expect((await first).status).toBe(200);
+    expect(slow.started()).toBe(1);
+  });
+
+  it("runs one upload of a user at a time, keeps the ticket of the refused one, and frees the slot after success and after failure", async () => {
+    const slow = slowStorage();
+    const { ask, ticketOf, put } = setup({ "/api/files.create": slow.route });
+    const one = ticketOf((await ask()).text);
+    const two = ticketOf((await ask()).text);
+    const three = ticketOf((await ask()).text);
+    const first = put(one);
+    await vi.waitFor(() => expect(slow.started()).toBe(1));
+    const refused = await put(two);
+    expect(refused.status).toBe(503);
+    expect(await refused.text()).toContain("another upload of this user is in progress");
+    slow.release();
+    expect((await first).status).toBe(200);
+    // After a success, the slot is free and the refused ticket still works.
+    expect((await put(two)).status).toBe(200);
+    // After a failure, the slot is free too.
+    expect((await put(three, png, { "content-length": "100" })).status).toBe(400);
+    expect((await put(ticketOf((await ask()).text))).status).toBe(200);
+  });
+
+  it("runs 2 uploads of different users at the same time, and refuses the third", async () => {
+    const slow = slowStorage();
+    const { ask, ticketOf, put } = setup({ "/api/files.create": slow.route });
+    const tickets = [];
+    for (const token of ["a", "b", "c"]) {
+      tickets.push(ticketOf((await ask({ name: "demo.mp4" }, token)).text));
+    }
+    const first = put(tickets[0]);
+    const second = put(tickets[1]);
+    await vi.waitFor(() => expect(slow.started()).toBe(2));
+    const third = await put(tickets[2]);
+    expect(third.status).toBe(503);
+    expect(await third.text()).toContain("the server is busy with other uploads");
+    slow.release();
+    expect((await first).status).toBe(200);
+    expect((await second).status).toBe(200);
+    expect((await put(tickets[2])).status).toBe(200);
+  });
+
+  it("gives up an upload that sends no data, and frees the slot", async () => {
+    const { ask, ticketOf, put, uploads } = setup();
+    const stalled = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(png.subarray(0, 2));
+      },
+    });
+    const response = await put(ticketOf((await ask()).text), stalled as unknown as BodyInit, { "content-length": "8" });
+    expect(response.status).toBe(408);
+    expect(await response.text()).toBe("Upload failed: no data arrived for 0 seconds. Call upload_attachment again to get a new command.\n");
+    expect(uploads).toHaveLength(0);
+    expect((await put(ticketOf((await ask()).text))).status).toBe(200);
+  });
+
+  it("keeps the tickets of each user apart", async () => {
+    const { ask, ticketOf, put, outline } = setup();
+    for (let i = 0; i < 20; i++) {
+      await ask({ name: "demo.mp4" }, "a");
+    }
+    expect((await ask({ name: "demo.mp4" }, "a")).isError).toBe(true);
+    const ofB = await ask({ name: "demo.mp4" }, "b");
+    expect(ofB.isError).toBe(false);
+    expect((await put(ticketOf(ofB.text))).status).toBe(200);
+    expect(outline.calls.find((call) => call.url.endsWith("/api/attachments.create"))!.headers.authorization).toBe("Bearer b");
+  });
+
+  it("removes the attachment record when the client disconnects during the upload to the storage", async () => {
+    const disconnect = new AbortController();
+    const { app, ask, ticketOf, outline } = setup({
+      "/api/files.create": () => {
+        disconnect.abort();
+        throw new DOMException("aborted", "AbortError");
+      },
+      "/api/attachments.delete": () => ({ success: true }),
+    });
+    const ticket = ticketOf((await ask()).text);
+    const request = new Request("https://outline.example.com/mcp", {
+      method: "PUT",
+      headers: { "x-upload-ticket": ticket, "content-length": String(png.length) },
+      body: png,
+      signal: disconnect.signal,
+    });
+    await expect(app.fetch(request)).rejects.toThrow("aborted");
+    const removal = outline.calls.find((call) => call.url.endsWith("/api/attachments.delete"))!;
+    expect(removal.body).toEqual({ id: "att-1" });
+    // The removal must not use the signal of the request, which is aborted at this time.
+    expect(removal.signal?.aborted).toBe(false);
   });
 
   it("refuses an archived document before it issues a ticket", async () => {

@@ -5,12 +5,42 @@ import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import type { App } from "./app.js";
 
 /**
+ * The body of a node:http request as a web stream that does nothing until the first read.
+ * `onFirstRead` runs one time, immediately before the first bytes are requested.
+ */
+function lazyBody(req: IncomingMessage, onFirstRead: () => void): ReadableStream<Uint8Array> {
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        if (!reader) {
+          onFirstRead();
+          reader = (Readable.toWeb(req) as unknown as ReadableStream<Uint8Array>).getReader();
+        }
+        const { done, value } = await reader.read();
+        if (done) {
+          controller.close();
+        } else {
+          controller.enqueue(value);
+        }
+      },
+      cancel(reason) {
+        return reader?.cancel(reason);
+      },
+    },
+    // No read ahead: the first read of the app is the first read of the request.
+    { highWaterMark: 0 },
+  );
+}
+
+/**
  * Converts a node:http request into a web-standard Request.
  * The body is streamed, so that the app can reject a request (wrong path, no token) without reading it.
  *
+ * @param onFirstRead runs immediately before the app reads the first bytes of the body.
  * @returns undefined when the request target is not a path on this origin.
  */
-export function toWebRequest(req: IncomingMessage, publicUrl: string, signal: AbortSignal): Request | undefined {
+export function toWebRequest(req: IncomingMessage, publicUrl: string, signal: AbortSignal, onFirstRead: () => void = () => {}): Request | undefined {
   const target = req.url ?? "/";
   // Only origin-form targets ("/path?query"). "//host/path" would replace the origin, and
   // absolute-form targets are for forward proxies.
@@ -38,7 +68,7 @@ export function toWebRequest(req: IncomingMessage, publicUrl: string, signal: Ab
     method: req.method,
     headers,
     signal,
-    ...(hasBody ? { body: Readable.toWeb(req) as unknown as ReadableStream<Uint8Array>, duplex: "half" } : {}),
+    ...(hasBody ? { body: lazyBody(req, onFirstRead), duplex: "half" } : {}),
   } as RequestInit);
 }
 
@@ -68,8 +98,15 @@ function sendPlain(res: ServerResponse, status: number, message: string): void {
   res.end(JSON.stringify({ error: message }));
 }
 
-/** Creates the node:http request listener for an app. */
-export function createListener(app: App, publicUrl: string): (req: IncomingMessage, res: ServerResponse) => void {
+/**
+ * Creates the node:http request listener for an app.
+ *
+ * @param expectsContinue true for a request with `Expect: 100-continue` (the "checkContinue" event). The client
+ *   then waits for "100 Continue" before it sends the body. The listener sends that only when the app starts to
+ *   read the body, so that a request that the app refuses (for example an upload without a valid ticket) gets its
+ *   answer before the client sends a large file.
+ */
+export function createListener(app: App, publicUrl: string, expectsContinue = false): (req: IncomingMessage, res: ServerResponse) => void {
   return (req, res) => {
     // When the client disconnects, stop the work for this request: the tool calls to Outline.
     const controller = new AbortController();
@@ -80,7 +117,11 @@ export function createListener(app: App, publicUrl: string): (req: IncomingMessa
     });
 
     void (async () => {
-      const request = toWebRequest(req, publicUrl, controller.signal);
+      const request = toWebRequest(req, publicUrl, controller.signal, () => {
+        if (expectsContinue && !res.headersSent) {
+          res.writeContinue();
+        }
+      });
       if (!request) {
         sendPlain(res, 400, "Bad request target");
         return;
@@ -108,6 +149,8 @@ export interface RunningServer {
 
 export function startServer(app: App, publicUrl: string, port: number, host?: string): Promise<RunningServer> {
   const server = createServer(createListener(app, publicUrl));
+  // Without this listener, node:http answers "100 Continue" itself, before the app sees the request.
+  server.on("checkContinue", createListener(app, publicUrl, true));
   let closing: Promise<void> | undefined;
 
   const shutdown = (graceMs = 5_000): Promise<void> => {

@@ -2,6 +2,8 @@ import type { Config } from "../config.js";
 
 /** Time limit for the upload of a file to the storage. */
 const UPLOAD_TIMEOUT_MS = 120_000;
+/** Time limit for the removal of an attachment record after a failed upload. */
+const CLEANUP_TIMEOUT_MS = 5_000;
 
 export interface Pagination {
   limit: number;
@@ -141,7 +143,8 @@ export class OutlineClient {
     };
   }
 
-  async post<T>(endpoint: string, body: Record<string, unknown> = {}): Promise<OutlineResponse<T>> {
+  /** @param signal replaces the signal of this client for this call, for example for a cleanup after the client disconnected. */
+  async post<T>(endpoint: string, body: Record<string, unknown> = {}, signal?: AbortSignal): Promise<OutlineResponse<T>> {
     const url = `${this.config.internalUrl}/api/${endpoint}`;
     for (let attempt = 0; ; attempt++) {
       const response = await this.fetchImpl(url, {
@@ -154,7 +157,7 @@ export class OutlineClient {
         },
         body: JSON.stringify(body),
         redirect: "manual",
-        signal: this.requestSignal(),
+        signal: signal ?? this.requestSignal(),
       });
 
       const retryAfter = retryAfterSeconds(response.headers.get("retry-after"), this.now());
@@ -412,7 +415,8 @@ export class OutlineClient {
       await response.body?.cancel();
     } catch (error) {
       // attachments.create already saved the attachment record. Remove it, so that no unused record stays.
-      await this.post("attachments.delete", { id: upload.attachment.id }).catch(() => undefined);
+      // The signal of this client is not used: it is already aborted when the cause is a client that disconnected.
+      await this.post("attachments.delete", { id: upload.attachment.id }, AbortSignal.timeout(CLEANUP_TIMEOUT_MS)).catch(() => undefined);
       throw error;
     }
     return { ...upload.attachment, size: file.bytes.byteLength };

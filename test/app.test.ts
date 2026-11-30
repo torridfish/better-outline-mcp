@@ -111,7 +111,7 @@ describe("MCP endpoint", () => {
       new Request("https://outline.example.com/mcp", { method, headers: { authorization: "Bearer tok" } }),
     );
     expect(response.status).toBe(405);
-    expect(response.headers.get("allow")).toBe("POST");
+    expect(response.headers.get("allow")).toBe("POST, PUT");
   });
 
   it("completes initialize and tools/list for a valid token", async () => {

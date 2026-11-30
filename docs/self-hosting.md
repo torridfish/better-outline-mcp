@@ -136,8 +136,8 @@ An agent cannot put a large file into a tool call, and it does not have the acce
 
 - A ticket is a random value of 256 bits. It works one time, for 10 minutes, for one document and one file name. A person who gets the ticket can upload one file to that document, and can do nothing else: the ticket does not give read access, and it does not show the access token.
 - The server keeps the access token of the user in memory until the ticket is used or expires. It keeps a hash of the ticket, not the ticket. It writes nothing to disk.
-- A user can have 20 unused tickets at the same time.
-- The server holds a file in memory while it sends the file to Outline (about three times the file size), and it handles 2 uploads at the same time. If you raise `MAX_UPLOAD_BYTES`, also raise the memory limit of the container (`mem_limit` in `deploy/compose.yml`).
+- A user can have 20 unused tickets at the same time, and all users together can have 500.
+- The server holds a file in memory while it sends the file to Outline (about three times the file size). It handles 2 uploads at the same time, and 1 upload for each user. It ends an upload that sends no data for 30 seconds. If you raise `MAX_UPLOAD_BYTES`, also raise the memory limit of the container (`mem_limit` in `deploy/compose.yml`).
 - Outline has its own limit for the file size (`FILE_STORAGE_UPLOAD_MAX_SIZE`). A service in front of Outline can have one too: for example, Cloudflare accepts a request body of 100 MB on the Free plan.
 
 ## Update, roll back
