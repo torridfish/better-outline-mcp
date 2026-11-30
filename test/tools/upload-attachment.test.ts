@@ -311,7 +311,7 @@ describe("upload_attachment with an upload ticket", () => {
     }
     const refused = await ask();
     expect(refused.isError).toBe(true);
-    expect(refused.text).toBe("You have too many upload tickets that are not used. Use them, or wait until they expire.");
+    expect(refused.text).toBe("There are too many upload tickets that are not used: yours, or those of all users together. Use yours, or wait until they expire.");
     clock.now += 10 * minute;
     expect((await ask()).isError).toBe(false);
   });
@@ -452,6 +452,28 @@ describe("upload_attachment with an upload ticket", () => {
     expect(removal.body).toEqual({ id: "att-1" });
     // The removal must not use the signal of the request, which is aborted at this time.
     expect(removal.signal?.aborted).toBe(false);
+  });
+
+  it("removes the attachment record after a disconnect also when Outline first answers 429", async () => {
+    const disconnect = new AbortController();
+    let removals = 0;
+    const { app, ask, ticketOf } = setup({
+      "/api/files.create": () => {
+        disconnect.abort();
+        throw new DOMException("aborted", "AbortError");
+      },
+      "/api/attachments.delete": () => (++removals === 1 ? jsonResponse(429, { error: "rate_limit_exceeded", message: "slow" }, { "retry-after": "0" }) : { success: true }),
+    });
+    const ticket = ticketOf((await ask()).text);
+    const request = new Request("https://outline.example.com/mcp", {
+      method: "PUT",
+      headers: { "x-upload-ticket": ticket, "content-length": String(png.length) },
+      body: png,
+      signal: disconnect.signal,
+    });
+    await expect(app.fetch(request)).rejects.toThrow("aborted");
+    // The wait before the second attempt must not end with the aborted signal of the request.
+    expect(removals).toBe(2);
   });
 
   it("refuses an archived document before it issues a ticket", async () => {

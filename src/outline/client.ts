@@ -165,7 +165,7 @@ export class OutlineClient {
         const waitMs = retryAfter !== undefined ? retryAfter * 1000 : 1000 * 2 ** attempt;
         if (waitMs <= this.maxRetryDelayMs) {
           await response.body?.cancel();
-          await this.sleep(waitMs, this.signal);
+          await this.sleep(waitMs, signal ?? this.signal);
           continue;
         }
       }

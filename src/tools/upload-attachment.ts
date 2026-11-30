@@ -121,7 +121,7 @@ async function upload(input: Input, context: ToolContext): Promise<string> {
     const contentType = typeOf(fileName!, input.content_type);
     const ticket = context.uploads.issue({ documentId: document.id, documentLabel: name, name: fileName!, contentType });
     if (!ticket) {
-      throw new ToolInputError("You have too many upload tickets that are not used. Use them, or wait until they expire.");
+      throw new ToolInputError("There are too many upload tickets that are not used: yours, or those of all users together. Use yours, or wait until they expire.");
     }
     const minutes = Math.round(context.uploads.ttlMs / 60_000);
     return [

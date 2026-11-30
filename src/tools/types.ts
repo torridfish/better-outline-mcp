@@ -22,7 +22,7 @@ export interface UploadIssuer {
   maxBytes: number;
   /** How long a ticket is valid, in milliseconds. */
   ttlMs: number;
-  /** @returns a ticket for one file of one document, or undefined when the user has too many valid tickets. */
+  /** @returns a ticket for one file of one document, or undefined when the user, or all users together, have too many valid tickets. */
   issue: (target: { documentId: string; documentLabel: string; name: string; contentType: string }) => string | undefined;
 }
 
