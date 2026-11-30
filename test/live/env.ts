@@ -10,5 +10,5 @@ export const liveEnabled = Boolean(liveUrl && liveToken);
 
 export function liveConfig(): Config {
   const origin = new URL(liveUrl!).origin;
-  return { publicUrl: origin, internalUrl: origin, mcpPath: "/mcp", port: 0, maxBodyBytes: 16 * 1024 * 1024 };
+  return { publicUrl: origin, internalUrl: origin, mcpPath: "/mcp", port: 0, maxBodyBytes: 16 * 1024 * 1024, maxUploadBytes: 50 * 1024 * 1024 };
 }

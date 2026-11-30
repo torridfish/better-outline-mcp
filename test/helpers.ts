@@ -7,6 +7,7 @@ export const testConfig: Config = {
   mcpPath: "/mcp",
   port: 8787,
   maxBodyBytes: 1024 * 1024,
+  maxUploadBytes: 1024 * 1024,
 };
 
 export interface RecordedCall {

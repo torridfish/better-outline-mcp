@@ -9,6 +9,8 @@ export interface Config {
   port: number;
   /** Largest request body that the server reads, in bytes. */
   maxBodyBytes: number;
+  /** Largest file that the server accepts for an upload ticket, in bytes. */
+  maxUploadBytes: number;
 }
 
 function origin(name: string, value: string): string {
@@ -56,5 +58,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   if (!Number.isInteger(maxBodyBytes) || maxBodyBytes < 1024) {
     throw new Error(`MAX_BODY_BYTES must be an integer of at least 1024, got "${env.MAX_BODY_BYTES}"`);
   }
-  return { publicUrl, internalUrl, mcpPath, port, maxBodyBytes };
+  const maxUploadBytes = Number(env.MAX_UPLOAD_BYTES ?? String(50 * 1024 * 1024));
+  if (!Number.isInteger(maxUploadBytes) || maxUploadBytes < 1024) {
+    throw new Error(`MAX_UPLOAD_BYTES must be an integer of at least 1024, got "${env.MAX_UPLOAD_BYTES}"`);
+  }
+  return { publicUrl, internalUrl, mcpPath, port, maxBodyBytes, maxUploadBytes };
 }

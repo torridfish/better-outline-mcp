@@ -4,10 +4,15 @@ import type { Config } from "./config.js";
 import { OutlineApiError, OutlineClient, type FetchLike } from "./outline/client.js";
 import { Workspace } from "./outline/workspace.js";
 import { createMcpServer } from "./server.js";
+import { describeError } from "./tools/result.js";
+import { uploadedMessage } from "./tools/upload-attachment.js";
+import { UPLOAD_TICKET_HEADER, UploadTickets, type UploadGrant } from "./uploads.js";
 
 export interface AppOptions {
   /** Used for all calls to Outline. Tests replace it. */
   fetch?: FetchLike;
+  /** The clock for the expiry of upload tickets. Tests replace it. */
+  now?: () => number;
 }
 
 export interface App {
@@ -22,6 +27,36 @@ function json(status: number, body: unknown, headers: Record<string, string> = {
   });
 }
 
+/** A plain text answer for the upload: the caller is a command line tool, and an agent reads its output. */
+function text(status: number, message: string): Response {
+  return new Response(`${message}\n`, { status, headers: { "content-type": "text/plain; charset=utf-8" } });
+}
+
+/**
+ * Reads a request body of a known length into one buffer.
+ * @returns undefined when the body does not have exactly `length` bytes.
+ */
+async function readExactly(body: ReadableStream<Uint8Array> | null, length: number): Promise<Uint8Array | undefined> {
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  if (body) {
+    const reader = body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (offset + value.byteLength > length) {
+        await reader.cancel().catch(() => undefined);
+        return undefined;
+      }
+      bytes.set(value, offset);
+      offset += value.byteLength;
+    }
+  }
+  return offset === length ? bytes : undefined;
+}
+
 function rpcError(status: number, message: string, headers: Record<string, string> = {}): Response {
   return json(status, { jsonrpc: "2.0", error: { code: -32000, message }, id: null }, headers);
 }
@@ -30,13 +65,19 @@ function rpcError(status: number, message: string, headers: Record<string, strin
  * Builds the HTTP application as a web-standard `fetch` function.
  *
  * Routes:
- * - `<mcpPath>`: this MCP server. The bearer token is checked with Outline, then used for all API calls.
+ * - `POST <mcpPath>`: this MCP server. The bearer token is checked with Outline, then used for all API calls.
+ * - `PUT <mcpPath>`: a file for an upload ticket that the upload_attachment tool issued. The ticket is the credential.
+ *   The upload uses the MCP path, so that the reverse proxy needs no other rule.
  * - `/.well-known/oauth-protected-resource<mcpPath>`: the OAuth metadata of this server, with Outline as the authorization server.
  * - `/healthz`: liveness check.
  */
 export function createApp(config: Config, options: AppOptions = {}): App {
   const fetchImpl: FetchLike = options.fetch ?? ((input, init) => fetch(input, init));
   const authenticator = new Authenticator(config, { fetch: fetchImpl });
+  const tickets = new UploadTickets({ now: options.now });
+  // A file is in memory while it goes to Outline, so only a few uploads run at the same time.
+  const maxActiveUploads = 2;
+  let activeUploads = 0;
 
   const handler: McpHttpHandler = createMcpHandler(
     ({ authInfo, requestInfo }) => {
@@ -56,6 +97,12 @@ export function createApp(config: Config, options: AppOptions = {}): App {
         workspace: new Workspace(client),
         user,
         publicUrl: config.publicUrl,
+        uploads: {
+          url: `${config.publicUrl}${config.mcpPath}`,
+          maxBytes: config.maxUploadBytes,
+          ttlMs: tickets.ttlMs,
+          issue: (target) => tickets.issue({ ...target, token, userId: user.id }),
+        },
       });
     },
     {
@@ -86,10 +133,83 @@ export function createApp(config: Config, options: AppOptions = {}): App {
     return origin && origin !== config.publicUrl ? rpcError(403, `Invalid Origin: ${origin}`) : undefined;
   }
 
+  /** Stores the file of one upload ticket in Outline, as the user who asked for the ticket. */
+  async function serveUpload(request: Request): Promise<Response> {
+    const again = "Call upload_attachment again to get a new command.";
+    const ticket = request.headers.get(UPLOAD_TICKET_HEADER)?.trim();
+    // All checks of the ticket and the size come before the body is read.
+    if (!ticket || !tickets.has(ticket)) {
+      return text(401, `Upload refused: the upload ticket is missing, not valid, already used, or expired. ${again}`);
+    }
+    const declared = request.headers.get("content-length");
+    const length = declared !== null && /^\d+$/.test(declared) ? Number(declared) : undefined;
+    if (length === undefined) {
+      return text(411, "Upload refused: the request has no Content-Length. Send the file with `curl -T <path-of-the-file>`. The ticket is still valid.");
+    }
+    if (length === 0) {
+      return text(400, "Upload refused: the file is empty. The ticket is still valid.");
+    }
+    if (length > config.maxUploadBytes) {
+      return text(
+        413,
+        `Upload refused: the file has ${Math.ceil(length / 1024 / 1024)} MB; the limit is ${Math.floor(config.maxUploadBytes / 1024 / 1024)} MB. The server admin can raise MAX_UPLOAD_BYTES. The ticket is still valid.`,
+      );
+    }
+    if (activeUploads >= maxActiveUploads) {
+      return text(503, "Upload refused: the server is busy with other uploads. Run the same command again in some seconds. The ticket is still valid.");
+    }
+    // The ticket works one time: a second request with it is refused, also while this one runs.
+    const grant: UploadGrant | undefined = tickets.take(ticket);
+    if (!grant) {
+      return text(401, `Upload refused: the upload ticket is missing, not valid, already used, or expired. ${again}`);
+    }
+    activeUploads++;
+    try {
+      return await storeUpload(request, grant, length);
+    } finally {
+      activeUploads--;
+    }
+  }
+
+  async function storeUpload(request: Request, grant: UploadGrant, length: number): Promise<Response> {
+    const again = "Call upload_attachment again to get a new command.";
+    let bytes: Uint8Array | undefined;
+    try {
+      bytes = await readExactly(request.body, length);
+    } catch (error) {
+      if (request.signal.aborted) {
+        throw error;
+      }
+      bytes = undefined;
+    }
+    if (!bytes) {
+      return text(400, `Upload failed: the file did not arrive completely. ${again}`);
+    }
+
+    const client = new OutlineClient(config, grant.token, {
+      fetch: fetchImpl,
+      signal: request.signal,
+      onUnauthorized: () => authenticator.invalidate(grant.token),
+    });
+    try {
+      const attachment = await client.uploadAttachment({ name: grant.name, contentType: grant.contentType, bytes, documentId: grant.documentId });
+      return text(200, uploadedMessage(attachment, grant.documentLabel));
+    } catch (error) {
+      if (request.signal.aborted) {
+        throw error;
+      }
+      const status = error instanceof OutlineApiError && error.status >= 400 && error.status < 500 ? error.status : 502;
+      return text(status, `Upload failed: ${describeError(error)} ${again}`);
+    }
+  }
+
   async function serveMcp(request: Request): Promise<Response> {
     const rejected = rejectOrigin(request);
     if (rejected) {
       return rejected;
+    }
+    if (request.method === "PUT") {
+      return serveUpload(request);
     }
     if (request.method !== "POST") {
       return json(405, { error: "Method not allowed. Use POST for MCP requests." }, { allow: "POST" });

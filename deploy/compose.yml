@@ -14,10 +14,11 @@ services:
       OUTLINE_INTERNAL_URL: ${OUTLINE_INTERNAL_URL:-http://outline:3000}
       MCP_PATH: ${MCP_PATH:-/mcp}
       PORT: "8787"
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-52428800}
     networks:
       - outline
     restart: unless-stopped
-    mem_limit: 256m
+    mem_limit: 512m
 
 networks:
   outline:

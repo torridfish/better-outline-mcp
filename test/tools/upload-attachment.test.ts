@@ -103,10 +103,13 @@ describe("upload_attachment", () => {
   });
 
   it.each([
-    [{}, "Give url or data, one of them."],
-    [{ url: "https://x.example/a", data: "AAAA" }, "Give url or data, one of them."],
+    [{}, "Give name (for a file on your disk), url, or data with name."],
+    [{ content_type: "image/png" }, "Give name (for a file on your disk), url, or data with name."],
+    [{ url: "https://x.example/a", data: "AAAA" }, "Give url or data, not the two."],
+    [{ name: "../a.png" }, 'name "../a.png" must be a file name without a path and without control characters.'],
+    [{ name: "a\nb.png" }, 'name "a b.png" must be a file name without a path and without control characters.'],
     [{ url: "ftp://x.example/a" }, 'url "ftp://x.example/a" is not an http or https URL.'],
-    [{ url: "https://x.example/a", name: "a.png" }, "name and content_type apply to data only. Outline takes them from the URL."],
+    [{ url: "https://x.example/a", name: "a.png" }, "name and content_type do not apply to url. Outline takes them from the URL."],
     [{ data: "AAAA" }, 'data needs name, the file name with extension (for example "chart.png").'],
     [{ data: "data:image/png;base64,AAAA", name: "a.png" }, "data is not base64. Give the file content encoded as base64, without a data: prefix."],
   ])("explains %j", async (args, message) => {
@@ -123,7 +126,7 @@ describe("upload_attachment", () => {
     const outline = fakeOutline({ "/api/auth.info": () => authInfo, ...workspaceRoutes, "/api/documents.info": () => document(), ...routes });
     const app = createApp({ ...testConfig, maxBodyBytes: 32 * 1024 * 1024 }, { fetch: outline.fetch });
     const result = await callTool({}, "upload_attachment", { document: "cOEBRahSNV", data: Buffer.alloc(10 * 1024 * 1024 + 1).toString("base64"), name: "big.bin" }, { app });
-    expect(result.text).toMatch(/the limit for data is 10 MB/);
+    expect(result.text).toMatch(/the limit for data is 10 MB\. For a larger file on your disk, give name without data\./);
     expect(uploads).toHaveLength(0);
   });
 
@@ -131,5 +134,165 @@ describe("upload_attachment", () => {
     const { routes } = storage();
     const result = await run({ data: png.toString("base64"), name: "a.png" }, { ...routes, "/api/documents.info": () => document({ archivedAt: "2026-11-01T00:00:00Z" }) });
     expect(result.text).toBe("[cOEBRahSNV] 2026-11-28 is archived. Restore it first.");
+  });
+});
+
+describe("upload_attachment with an upload ticket", () => {
+  const minute = 60_000;
+
+  /** One app and one fake Outline, so that a ticket from a tool call is valid for the upload that follows. */
+  function setup(extra: Record<string, Route> = {}, config = testConfig) {
+    const { routes, uploads } = storage();
+    const clock = { now: 1_000_000 };
+    const outline = fakeOutline({ "/api/auth.info": () => authInfo, ...workspaceRoutes, "/api/documents.info": () => document(), ...routes, ...extra });
+    const app = createApp(config, { fetch: outline.fetch, now: () => clock.now });
+    const ask = (args: Record<string, unknown> = { name: "demo.mp4" }, token = "tok") => callTool({}, "upload_attachment", { document: "cOEBRahSNV", ...args }, { app, token });
+    const ticketOf = (text: string) => /x-upload-ticket: ([A-Za-z0-9_-]+)"/.exec(text)![1]!;
+    const put = (ticket: string | undefined, body: BodyInit | null = png, headers: Record<string, string> = {}) =>
+      app.fetch(
+        new Request("https://outline.example.com/mcp", {
+          method: "PUT",
+          headers: { ...(ticket === undefined ? {} : { "x-upload-ticket": ticket }), ...(body === null ? {} : { "content-length": String((body as Buffer).length) }), ...headers },
+          body,
+          ...(body === null ? {} : { duplex: "half" }),
+        } as RequestInit),
+      );
+    return { app, outline, uploads, clock, ask, ticketOf, put };
+  }
+
+  it("returns a curl command with a ticket, and uploads nothing", async () => {
+    const { ask, ticketOf, outline, uploads } = setup();
+    const result = await ask();
+    expect(result.isError, result.text).toBe(false);
+    const ticket = ticketOf(result.text);
+    expect(ticket).toHaveLength(43);
+    expect(result.text).toBe(
+      [
+        'Nothing is uploaded yet. To upload "demo.mp4" (video/mp4) to [cOEBRahSNV] 2026-11-28, run this command in a shell, with the path of the file on your disk:',
+        `curl -sS -T <path-of-the-file> -H "x-upload-ticket: ${ticket}" "https://outline.example.com/mcp"`,
+        "The command prints the markdown to add with edit_document. The ticket works one time, for 10 minutes, for a file of at most 1 MB.",
+      ].join("\n"),
+    );
+    expect(uploads).toHaveLength(0);
+    expect(outline.calls.filter((call) => /attachments|files/.test(call.url))).toHaveLength(0);
+  });
+
+  it("stores the file that arrives with the ticket, as the user of the ticket, and answers with the markdown", async () => {
+    const { ask, ticketOf, put, outline, uploads } = setup();
+    const ticket = ticketOf((await ask({ name: "chart.png" }, "user-token")).text);
+    const response = await put(ticket);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await response.text()).toBe('Uploaded "chart.png" (8 bytes) to [cOEBRahSNV] 2026-11-28. It is not in the text yet: add this markdown with edit_document:\n![chart.png](/api/attachments.redirect?id=att-1)\n');
+    const create = outline.calls.find((call) => call.url.endsWith("/api/attachments.create"))!;
+    expect(create.headers.authorization).toBe("Bearer user-token");
+    expect(create.body).toEqual({ name: "chart.png", contentType: "image/png", size: 8, preset: "documentAttachment", documentId: ids.day });
+    expect(uploads).toHaveLength(1);
+  });
+
+  it("uses the given content type", async () => {
+    const { ask, ticketOf, put, outline } = setup();
+    const ticket = ticketOf((await ask({ name: "clip.bin", content_type: "video/webm" })).text);
+    expect((await put(ticket)).status).toBe(200);
+    expect((outline.calls.find((call) => call.url.endsWith("/api/attachments.create"))!.body as { contentType: string }).contentType).toBe("video/webm");
+  });
+
+  it("accepts a ticket one time only", async () => {
+    const { ask, ticketOf, put, uploads } = setup();
+    const ticket = ticketOf((await ask()).text);
+    expect((await put(ticket)).status).toBe(200);
+    const second = await put(ticket);
+    expect(second.status).toBe(401);
+    expect(await second.text()).toBe("Upload refused: the upload ticket is missing, not valid, already used, or expired. Call upload_attachment again to get a new command.\n");
+    expect(uploads).toHaveLength(1);
+  });
+
+  it("refuses a ticket after 10 minutes", async () => {
+    const { ask, ticketOf, put, clock, uploads } = setup();
+    const ticket = ticketOf((await ask()).text);
+    clock.now += 10 * minute;
+    expect((await put(ticket)).status).toBe(401);
+    expect(uploads).toHaveLength(0);
+  });
+
+  it.each([undefined, "", "not-a-ticket"])("refuses the ticket %j without a call to Outline", async (ticket) => {
+    const { put, outline } = setup();
+    expect((await put(ticket)).status).toBe(401);
+    expect(outline.calls).toHaveLength(0);
+  });
+
+  it("does not accept the access token in place of a ticket", async () => {
+    const { put, outline } = setup();
+    expect((await put(undefined, png, { authorization: "Bearer tok" })).status).toBe(401);
+    expect(outline.calls).toHaveLength(0);
+  });
+
+  it("refuses a file over the limit before it reads the file, and keeps the ticket", async () => {
+    const { ask, ticketOf, put, uploads } = setup({}, { ...testConfig, maxUploadBytes: 4 });
+    const ticket = ticketOf((await ask()).text);
+    const refused = await put(ticket);
+    expect(refused.status).toBe(413);
+    expect(await refused.text()).toContain("the limit is 0 MB");
+    expect(uploads).toHaveLength(0);
+    expect((await put(ticket, png.subarray(0, 4))).status).toBe(200);
+  });
+
+  it("refuses an empty file and a request without a length, and keeps the ticket", async () => {
+    const { ask, ticketOf, put } = setup();
+    const ticket = ticketOf((await ask()).text);
+    expect((await put(ticket, null, { "content-length": "0" })).status).toBe(400);
+    expect((await put(ticket, null)).status).toBe(411);
+    expect((await put(ticket)).status).toBe(200);
+  });
+
+  it("refuses a file that is shorter than its declared length", async () => {
+    const { ask, ticketOf, put, uploads } = setup();
+    const ticket = ticketOf((await ask()).text);
+    const response = await put(ticket, png, { "content-length": "100" });
+    expect(response.status).toBe(400);
+    expect(await response.text()).toBe("Upload failed: the file did not arrive completely. Call upload_attachment again to get a new command.\n");
+    expect(uploads).toHaveLength(0);
+  });
+
+  it("reports an error of Outline, and removes the attachment record", async () => {
+    const { ask, ticketOf, put, outline } = setup({
+      "/api/files.create": () => jsonResponse(400, { error: "validation_error", message: "The uploaded file exceeds the declared size" }),
+      "/api/attachments.delete": () => ({ success: true }),
+    });
+    const response = await put(ticketOf((await ask()).text));
+    expect(response.status).toBe(400);
+    expect(await response.text()).toContain("Upload failed: Outline API error on upload (HTTP 400, http_400): The uploaded file exceeds the declared size Call upload_attachment again");
+    expect(outline.calls.find((call) => call.url.endsWith("/api/attachments.delete"))?.body).toEqual({ id: "att-1" });
+  });
+
+  it("reports an access token that expired after the ticket was issued", async () => {
+    const { ask, ticketOf, put } = setup({ "/api/attachments.create": () => jsonResponse(401, { error: "authentication_required", message: "expired" }) });
+    const response = await put(ticketOf((await ask()).text));
+    expect(response.status).toBe(401);
+    expect(await response.text()).toContain("Outline rejected the access token.");
+  });
+
+  it("refuses a browser request from another origin", async () => {
+    const { ask, ticketOf, put, uploads } = setup();
+    const ticket = ticketOf((await ask()).text);
+    expect((await put(ticket, png, { origin: "https://evil.example" })).status).toBe(403);
+    expect(uploads).toHaveLength(0);
+  });
+
+  it("limits the tickets of one user that are not used", async () => {
+    const { ask, clock } = setup();
+    for (let i = 0; i < 20; i++) {
+      expect((await ask()).isError).toBe(false);
+    }
+    const refused = await ask();
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toBe("You have too many upload tickets that are not used. Use them, or wait until they expire.");
+    clock.now += 10 * minute;
+    expect((await ask()).isError).toBe(false);
+  });
+
+  it("refuses an archived document before it issues a ticket", async () => {
+    const { ask } = setup({ "/api/documents.info": () => document({ deletedAt: "2026-11-01T00:00:00Z" }) });
+    expect((await ask()).text).toBe("[cOEBRahSNV] 2026-11-28 is in the trash. Restore it first.");
   });
 });

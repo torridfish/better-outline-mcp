@@ -14,7 +14,8 @@
 | `OUTLINE_INTERNAL_URL` | no | `OUTLINE_PUBLIC_URL` | Base URL that this server uses to call Outline |
 | `MCP_PATH` | no | `/mcp` | Path of this server |
 | `PORT` | no | `8787` | Listen port |
-| `MAX_BODY_BYTES` | no | `16777216` | Largest request body that the server reads |
+| `MAX_BODY_BYTES` | no | `16777216` | Largest request body of an MCP call that the server reads |
+| `MAX_UPLOAD_BYTES` | no | `52428800` | Largest file that the server accepts for an upload ticket (see [File uploads](#file-uploads)) |
 
 ## Step 1: Check the Outline settings
 
@@ -102,6 +103,8 @@ outline.example.com {
 
 Restart or reload the reverse proxy after the change.
 
+The same `/mcp` path also receives file uploads (see [File uploads](#file-uploads)), so no other rule is necessary. If the reverse proxy limits the size of a request body, raise that limit for `/mcp`. For example, nginx accepts 1 MB by default: add `client_max_body_size 50m;` to the `location` block.
+
 ## Step 4: Check it
 
 ```bash
@@ -127,6 +130,16 @@ Then sign in when the client asks (in Claude Code, with `/mcp`).
 
 A client without OAuth can send an Outline API key instead: `Authorization: Bearer <API key>`. The API key needs the scopes for the tools that you use (read, and write for changes).
 
+## File uploads
+
+An agent cannot put a large file into a tool call, and it does not have the access token. So `upload_attachment` can issue an upload ticket for one file of one document. The agent then sends the file with `curl` as `PUT /mcp`, with the ticket in the `x-upload-ticket` header. The server stores the file in Outline as the user who asked for the ticket.
+
+- A ticket is a random value of 256 bits. It works one time, for 10 minutes, for one document and one file name. A person who gets the ticket can upload one file to that document, and can do nothing else: the ticket does not give read access, and it does not show the access token.
+- The server keeps the access token of the user in memory until the ticket is used or expires. It keeps a hash of the ticket, not the ticket. It writes nothing to disk.
+- A user can have 20 unused tickets at the same time.
+- The server holds a file in memory while it sends the file to Outline (about three times the file size), and it handles 2 uploads at the same time. If you raise `MAX_UPLOAD_BYTES`, also raise the memory limit of the container (`mem_limit` in `deploy/compose.yml`).
+- Outline has its own limit for the file size (`FILE_STORAGE_UPLOAD_MAX_SIZE`). A service in front of Outline can have one too: for example, Cloudflare accepts a request body of 100 MB on the Free plan.
+
 ## Update, roll back
 
 - Update: `git pull`, then run the `docker compose ... up -d --build` command of step 2 again. `/mcp` is unavailable for a few seconds.
@@ -140,4 +153,6 @@ A client without OAuth can send an Outline API key instead: `Authorization: Bear
 | The client cannot sign in | The MCP setting of the workspace is off, `OAUTH_DISABLE_DCR` is set, or the reverse proxy sends `/.well-known/oauth-authorization-server` or `/oauth/*` to this server. |
 | HTTP 502 "Outline could not check the access token" | `OUTLINE_INTERNAL_URL` does not reach Outline. Check it from the container or the host of this server. |
 | HTTP 403 "Invalid Origin" | The client sends an `Origin` header of another site. A browser-based client must run on the Outline origin. |
+| The `curl` command of `upload_attachment` answers HTTP 413 without the text "Upload refused" | The reverse proxy refuses the size of the file. Raise its limit for the request body (see step 3). |
+| The `curl` command of `upload_attachment` answers HTTP 405 | The server runs a version without file uploads. Update it. |
 | HTTP 403 "MCP access is turned off for this Outline workspace" | A workspace admin turned off external MCP clients in the Outline settings. A change of this setting, or of the MCP guidance, can take up to 60 seconds to apply. |
