@@ -9,6 +9,7 @@ describe("loadConfig", () => {
       mcpPath: "/mcp",
       port: 8787,
       maxBodyBytes: 16 * 1024 * 1024,
+      maxUploadBytes: 50 * 1024 * 1024,
     });
   });
 
@@ -20,6 +21,7 @@ describe("loadConfig", () => {
         MCP_PATH: "/mcp2",
         PORT: "9000",
         MAX_BODY_BYTES: "2048",
+        MAX_UPLOAD_BYTES: "4096",
       }),
     ).toEqual({
       publicUrl: "https://outline.example.com",
@@ -27,6 +29,7 @@ describe("loadConfig", () => {
       mcpPath: "/mcp2",
       port: 9000,
       maxBodyBytes: 2048,
+      maxUploadBytes: 4096,
     });
   });
 
@@ -44,6 +47,7 @@ describe("loadConfig", () => {
     [{ OUTLINE_PUBLIC_URL: "https://o.example", OUTLINE_INTERNAL_URL: "not a url" }, /OUTLINE_INTERNAL_URL must be an absolute URL/],
     [{ OUTLINE_PUBLIC_URL: "https://o.example", MCP_PATH: "/healthz" }, /MCP_PATH must not be "\/healthz"/],
     [{ OUTLINE_PUBLIC_URL: "https://o.example", MAX_BODY_BYTES: "10" }, /MAX_BODY_BYTES must be an integer of at least 1024/],
+    [{ OUTLINE_PUBLIC_URL: "https://o.example", MAX_UPLOAD_BYTES: "10" }, /MAX_UPLOAD_BYTES must be an integer of at least 1024/],
   ])("rejects %j", (env, message) => {
     expect(() => loadConfig(env)).toThrow(message);
   });

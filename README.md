@@ -34,7 +34,7 @@ Instead of full JSON objects and UUIDs, as the built-in Outline MCP server uses,
 | `organize_document` | Moves, publishes, unpublishes, duplicates or restores a document |
 | `write_comment` | Adds, replies to, edits, resolves or unresolves a comment |
 | `manage_collection` | Creates a collection, or changes its name, description, access, icon or color |
-| `upload_attachment` | Uploads a file from a URL or from base64 data, and returns the markdown for it |
+| `upload_attachment` | Uploads a file from the disk of the agent, from a URL or from base64 data, and returns the markdown for it |
 | `archive_or_trash_document` | Archives a document or moves it to the trash, with a dry run |
 | `delete_collection` | Archives or deletes a collection, with a dry run that is on by default |
 

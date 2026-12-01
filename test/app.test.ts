@@ -111,7 +111,7 @@ describe("MCP endpoint", () => {
       new Request("https://outline.example.com/mcp", { method, headers: { authorization: "Bearer tok" } }),
     );
     expect(response.status).toBe(405);
-    expect(response.headers.get("allow")).toBe("POST");
+    expect(response.headers.get("allow")).toBe("POST, PUT");
   });
 
   it("completes initialize and tools/list for a valid token", async () => {
@@ -124,6 +124,7 @@ describe("MCP endpoint", () => {
     expect(initBody.result.serverInfo).toMatchObject({ name: "better-outline" });
     expect(initBody.result.capabilities.tools).toBeDefined();
     expect(initBody.result.instructions).toContain("[brackets]");
+    expect(initBody.result.instructions).toContain("A video player: [name 640x360](url)");
 
     const list = await app.fetch(mcpRequest("tools/list", {}, { token: "tok" }));
     expect(list.status).toBe(200);
