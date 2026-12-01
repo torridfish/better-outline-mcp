@@ -73,6 +73,20 @@ describe("upload_attachment", () => {
     expect(result.text).toMatch(/not HTTPS/);
   });
 
+  it("returns the markdown of a video player and of a download link for a video", async () => {
+    const { routes } = storage();
+    const result = await run({ data: png.toString("base64"), name: "clip [1].mp4" }, routes);
+    expect(result.text).toBe(
+      [
+        'Uploaded "clip [1].mp4" (8 bytes) to [cOEBRahSNV] 2026-11-28. It is not in the text yet: add one of these two lines with edit_document.',
+        "A video player. Replace WIDTHxHEIGHT with the display size in pixels that you choose, for example 640x360, and keep the proportions of the video:",
+        "[clip (1).mp4 WIDTHxHEIGHT](/api/attachments.redirect?id=att-1)",
+        "A download link:",
+        "[clip (1).mp4 8](/api/attachments.redirect?id=att-1)",
+      ].join("\n"),
+    );
+  });
+
   it("asks Outline to fetch a URL", async () => {
     const { routes } = storage();
     const result = await run({ url: "https://example.com/report.pdf" }, routes);
@@ -203,7 +217,9 @@ describe("upload_attachment with an upload ticket", () => {
   it("uses the given content type", async () => {
     const { ask, ticketOf, put, outline } = setup();
     const ticket = ticketOf((await ask({ name: "clip.bin", content_type: "video/webm" })).text);
-    expect((await put(ticket)).status).toBe(200);
+    const response = await put(ticket);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("[clip.bin WIDTHxHEIGHT](/api/attachments.redirect?id=att-1)\nA download link:\n[clip.bin 8](/api/attachments.redirect?id=att-1)\n");
     expect((outline.calls.find((call) => call.url.endsWith("/api/attachments.create"))!.body as { contentType: string }).contentType).toBe("video/webm");
   });
 

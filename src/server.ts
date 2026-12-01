@@ -10,7 +10,9 @@ Ids: tool results show the id of a document or collection in [brackets], for exa
 
 Typical sequence: search_documents or browse_collections to find a document, read_document to read it (use view "outline" first for a long document), then edit_document with the revision number that read_document returned.
 
-Document content is markdown and must not start with a level 1 heading: the title is a separate field.`;
+Document content is markdown and must not start with a level 1 heading: the title is a separate field.
+
+Files in a document: upload_attachment stores a file and returns its URL. The markdown decides how Outline shows the file. An image: ![caption](url), or ![caption](url " =640x360") to set the display size in pixels. A video player: [name 640x360](url), where the last word of the link text is the display size in pixels as WIDTHxHEIGHT. A download link: [name 12345](url), where the last word is the file size in bytes.`;
 
 /** The instructions for one user: the fixed text, then the workspace guidance of the admins, as the built-in Outline MCP server does. */
 export function instructionsFor(guidance: string | undefined): string {

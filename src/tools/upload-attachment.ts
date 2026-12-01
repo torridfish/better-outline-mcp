@@ -44,19 +44,28 @@ export interface UploadedAttachment {
   contentType: string;
 }
 
-function markdownFor(attachment: UploadedAttachment): string {
+/**
+ * The text that tells the caller that the file is stored, and how to show it in the document.
+ *
+ * Outline shows a link to a stored file by the last word of the link text: a size in bytes makes a download
+ * link, and WIDTHxHEIGHT makes a video player. An image has its own syntax.
+ */
+export function uploadedMessage(attachment: UploadedAttachment, documentLabel: string): string {
   const url = `/api/attachments.redirect?id=${attachment.id}`;
   // A bracket or a line break in the name would end the link text early. The stored name does not change.
   const label = attachment.name.replace(/\[/g, "(").replace(/\]/g, ")").replace(/\s+/g, " ").trim();
-  return attachment.contentType.startsWith("image/") ? `![${label}](${url})` : `[${label} ${attachment.size}](${url})`;
-}
-
-/** The text that tells the caller that the file is stored, and how to show it in the document. */
-export function uploadedMessage(attachment: UploadedAttachment, documentLabel: string): string {
-  return [
-    `Uploaded "${attachment.name}" (${plural(attachment.size, "byte")}) to ${documentLabel}. It is not in the text yet: add this markdown with edit_document:`,
-    markdownFor(attachment),
-  ].join("\n");
+  const uploaded = `Uploaded "${attachment.name}" (${plural(attachment.size, "byte")}) to ${documentLabel}. It is not in the text yet:`;
+  const download = `[${label} ${attachment.size}](${url})`;
+  if (attachment.contentType.startsWith("video/")) {
+    return [
+      `${uploaded} add one of these two lines with edit_document.`,
+      "A video player. Replace WIDTHxHEIGHT with the display size in pixels that you choose, for example 640x360, and keep the proportions of the video:",
+      `[${label} WIDTHxHEIGHT](${url})`,
+      "A download link:",
+      download,
+    ].join("\n");
+  }
+  return [`${uploaded} add this markdown with edit_document:`, attachment.contentType.startsWith("image/") ? `![${label}](${url})` : download].join("\n");
 }
 
 /** A size limit for a message, in MB, or in KB when it is below 1 MB. */

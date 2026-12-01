@@ -124,6 +124,7 @@ describe("MCP endpoint", () => {
     expect(initBody.result.serverInfo).toMatchObject({ name: "better-outline" });
     expect(initBody.result.capabilities.tools).toBeDefined();
     expect(initBody.result.instructions).toContain("[brackets]");
+    expect(initBody.result.instructions).toContain("A video player: [name 640x360](url)");
 
     const list = await app.fetch(mcpRequest("tools/list", {}, { token: "tok" }));
     expect(list.status).toBe(200);
