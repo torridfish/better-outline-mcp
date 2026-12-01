@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { toolRegistrars } from "./tools/index.js";
 import type { ToolContext } from "./tools/types.js";
 
-export const SERVER_VERSION = "0.1.0";
+export const SERVER_VERSION = "0.2.0";
 
 export const instructions = `Tools for one Outline workspace (a wiki of markdown documents that are grouped in collections).
 
